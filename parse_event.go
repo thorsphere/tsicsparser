@@ -3,7 +3,7 @@
 // (FSL-1.1-ALv2) that can be found in the LICENSE file.
 package tsicsparser
 
-// Package tsicsparser provides functions for parsing ICS files.
+// Import necessary packages for ICS parsing and error handling.
 import (
 	"fmt"  // For formatting error messages.
 	"time" // For time operations.
