@@ -85,8 +85,7 @@
   │  UID       │  7fbb0f90-0933-49aa-b  │
   │            │  76f-273e4445ce3e      │
   ├────────────┼────────────────────────┤
-  │  Summary   │  Test recurring        │
-  │            │  event                 │
+  │  Summary   │  Test recurring event  │
   │  Location  │  Washington, DC        │
   │  Start     │  2025-01-06T14:00:00Z  │
   │  End       │  2025-01-06T14:30:00Z  │
@@ -97,8 +96,8 @@
   │  UID       │  a6ebd88c-4610-479a-a  │
   │            │  78e-2387b3e95ed7      │
   ├────────────┼────────────────────────┤
-  │  Summary   │  Test recurring        │
-  │            │  event with until      │
+  │  Summary   │  Test recurring event  │
+  │            │  with until            │
   │  Location  │  Washington, DC        │
   │  Start     │  2025-03-03T14:00:00Z  │
   │  End       │  2025-03-03T14:45:00Z  │
