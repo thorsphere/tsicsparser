@@ -1,119 +1,207 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tsicsparser
 
-// Import the tserr package to handle error reporting and formatting in the functions.
+// Import packages for parsing rule parts and reporting errors.
 import (
-	"fmt"     // For formatting error messages
-	"strconv" // For converting string representations of numbers to integers
-	"strings" // For string manipulation functions like Split and SplitN
+	"strconv" // Import the strconv package to parse month numbers.
+	"strings" // Import the strings package to split recurrence rules.
 
-	"github.com/thorsphere/tserr" // For error handling and reporting
+	"github.com/thorsphere/tserr" // Import the tserr package to report invalid rules.
 )
 
-// RRule represents a recurrence rule for timezone transitions.
+// RRule represents a supported yearly timezone transition rule.
+// The zero value does not describe a valid rule.
 type RRule struct {
-	Freq    string // e.g., "YEARLY"
-	ByMonth int    // 1-12
-	ByDay   string // e.g., "1SU", "-1SU"
+	Freq    string // Freq is YEARLY for a supported transition rule.
+	ByMonth int    // ByMonth is 1–12, or 0 to use the DTSTART month.
+	ByDay   string // ByDay is a single ordinal weekday, such as "1SU" or "-1SU".
 }
 
-// parseRRule parses an RRULE value for timezone transitions like "FREQ=YEARLY;BYMONTH=3;BYDAY=2SU".
+// parseRRule returns the yearly timezone transition rule encoded in s, or an error
+// if s contains invalid values or parts other than FREQ, BYMONTH, and BYDAY.
 func parseRRule(s string) (*RRule, error) {
-	// Return an error if the RRULE string is empty, as it cannot be parsed.
-	if s == "" {
-		return nil, tserr.InvalidFormat("empty RRULE")
-	}
-	// Initialize an empty RRule struct to hold the parsed values.
+	// Keep the zero month as the sentinel for the DTSTART fallback.
 	var rrule RRule
-	// Split the RRULE string by semicolons to separate each key-value pair.
-	// Iterate over each part of the RRULE string.
-	for part := range strings.SplitSeq(s, ";") {
-		// Split each part by the first "=" to separate the key and value.
-		kv := strings.SplitN(part, "=", 2)
-		// If the split does not result in exactly two parts (key and value),
-		// return an error indicating invalid format.
-		if len(kv) != 2 {
-			return nil, tserr.InvalidFormat(fmt.Sprintf("invalid RRULE part: %s", part))
-		}
-		// Use a switch statement to handle different keys in the RRULE.
-		switch kv[0] {
-		// If the key is "FREQ", assign the value to the Freq field of the RRule struct.
+	// Validate the parts represented by RRule and reject any others.
+	err := walkRRule(s, func(name, value string) error {
+		// Interpret only the fields used by timezone conversion.
+		switch name {
 		case "FREQ":
-			rrule.Freq = kv[1]
-		// If the key is "BYMONTH", convert the value to an integer and
-		// assign it to the ByMonth field.
-		case "BYMONTH":
-			// Convert the value to an integer representing the month (1-12).
-			month, err := strconv.Atoi(kv[1])
-			// If there is an error converting the value to an integer,
-			// return an error indicating invalid format.
-			if err != nil {
-				return nil, tserr.InvalidFormat(fmt.Sprintf("invalid RRULE part: %s", part))
+			// Reject frequencies that would otherwise be evaluated as yearly.
+			if value != "YEARLY" {
+				// Explain the supported frequency.
+				return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE FREQ", Value: value, Detail: "timezone rules require YEARLY"})
 			}
-			// Assign the parsed month value to the ByMonth field of the RRule struct.
-			rrule.ByMonth = month
-		// If the key is "BYDAY", assign the value to the ByDay field of the RRule struct.
+			// Record the supported frequency.
+			rrule.Freq = value
+		case "BYMONTH":
+			// Parse one unsigned month rather than an RFC BYMONTH list.
+			month, err := strconv.ParseUint(value, 10, 8)
+			// Reject invalid months, including explicit zero, which means omission internally.
+			if err != nil || len(value) > 2 || month < 1 || month > 12 {
+				// Report the single-month subset.
+				return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE BYMONTH", Value: value, Detail: "expected a single month from 1 to 12"})
+			}
+			// Record the validated month.
+			rrule.ByMonth = int(month)
 		case "BYDAY":
-			rrule.ByDay = kv[1]
+			// Parse one ordinal weekday using the same parser as timezone conversion.
+			ordinal, _, err := parseByDay(value)
+			// Propagate invalid weekday or ordinal syntax.
+			if err != nil {
+				// Keep the weekday parser's error details.
+				return err
+			}
+			// Count the ordinal digits and weekday letters without an optional sign.
+			unsigned := strings.TrimLeft(value, "+-")
+			// Reject ordinals that cannot identify any weekday in a single month.
+			if len(unsigned) > 4 || ordinal == 0 || ordinal < -5 || ordinal > 5 {
+				// Report the supported ordinal range.
+				return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE BYDAY", Value: value, Detail: "expected one weekday with an ordinal from -5 to -1 or 1 to 5"})
+			}
+			// Preserve the weekday as written.
+			rrule.ByDay = value
+		default:
+			// Reject unsupported parts rather than computing transitions without them.
+			return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE part", Value: name, Detail: "unsupported in timezone rules"})
 		}
+		// Continue to the next part.
+		return nil
+	})
+	// Do not return a partially parsed rule on error.
+	if err != nil {
+		// Propagate the offending part's error.
+		return nil, err
 	}
-	// Return the parsed RRule struct and a nil error, indicating successful parsing.
+	// Require the fields that determine the supported transition pattern.
+	if rrule.Freq == "" || rrule.ByDay == "" {
+		// Explain which fields must be supplied.
+		return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE", Detail: "timezone rules require FREQ and BYDAY"})
+	}
+	// Return the validated transition pattern.
 	return &rrule, nil
 }
 
-// validateRRule performs cheap syntactic validation of an RRULE value
-// without interpreting it: FREQ is required and must be one of the seven
-// defined values, and UNTIL and COUNT MUST NOT both be present (RFC 5545
-// §3.3.10). Expansion semantics (BY* rules, INTERVAL, ...) are not
-// validated — the rule is stored verbatim for the caller.
+// validateRRule returns an error if s fails basic event RRULE syntax checks.
+// It checks FREQ, UNTIL, COUNT, and INTERVAL without validating BY* values or
+// checking whether the rule is consistent with DTSTART.
 func validateRRule(s string) error {
-	// Return an error if the RRULE string is empty, as it cannot be parsed.
-	if s == "" {
-		return tserr.InvalidFormat("empty RRULE")
-	}
-	// Initialize flags to indicate whether FREQ, UNTIL, and COUNT are present.
+	// Track the required frequency and mutually exclusive end conditions.
 	var hasFreq, hasUntil, hasCount bool
-	// Iterate over each part of the RRULE string.
-	for part := range strings.SplitSeq(s, ";") {
-		// Split each part by the first "=" to separate the key and value.
-		kv := strings.SplitN(part, "=", 2)
-		// If the split does not result in exactly two parts (key and value),
-		// return an error indicating invalid format.
-		if len(kv) != 2 {
-			return tserr.InvalidFormat(fmt.Sprintf("invalid RRULE part: %s", part))
-		}
-		// Use a switch statement to handle different keys in the RRULE.
-		switch kv[0] {
-		case "FREQ": // FREQ is required
-			switch kv[1] { // If the FREQ value is one of the seven defined values, set hasFreq to true.
+	// Validate each supported value without transforming it.
+	err := walkRRule(s, func(name, value string) error {
+		// Leave BY* and unknown values to the caller that expands the rule.
+		switch name {
+		case "FREQ":
+			// Recognize the seven RFC 5545 frequencies.
+			switch value {
 			case "SECONDLY", "MINUTELY", "HOURLY", "DAILY", "WEEKLY", "MONTHLY", "YEARLY":
+				// Record the valid frequency.
 				hasFreq = true
-			default: // If the FREQ value is not one of the seven defined values, return an error.
-				return tserr.InvalidFormat(fmt.Sprintf("invalid RRULE FREQ value: %s", kv[1]))
+			default:
+				// Reject any unrecognized frequency.
+				return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE FREQ", Value: value, Detail: "unrecognized frequency"})
 			}
-		case "UNTIL": // UNTIL is optional
-			// If the UNTIL value is not a valid datetime, return an error.
-			if _, _, err := parseICSDateTime(kv[1]); err != nil {
-				// If the UNTIL value is not a valid date, try parsing it as a date-only value.
-				if _, err := parseICSDate(kv[1]); err != nil {
-					return tserr.InvalidFormat(fmt.Sprintf("invalid RRULE UNTIL value: %s", kv[1]))
+		case "UNTIL":
+			// Accept a DATE-TIME or a date-only value.
+			if _, _, err := parseICSDateTime(value); err != nil {
+				// Try the date-only form if DATE-TIME parsing fails.
+				if _, err := parseICSDate(value); err != nil {
+					// Reject values that match neither form.
+					return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE UNTIL", Value: value, Detail: "expected DATE or DATE-TIME"})
 				}
 			}
+			// Record the presence of a valid end date.
 			hasUntil = true
-		case "COUNT": // COUNT is optional
-			hasCount = true
+		case "COUNT", "INTERVAL":
+			// Require a positive decimal integer without imposing a machine-sized limit.
+			if !isPositiveRRuleInteger(value) {
+				// Report which numeric rule part is invalid.
+				return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE " + name, Value: value, Detail: "expected a positive decimal integer"})
+			}
+			// Record whether the numeric part sets an occurrence limit.
+			hasCount = hasCount || name == "COUNT"
+		}
+		// Continue checking the remaining parts.
+		return nil
+	})
+	// Stop when a part fails syntax or value validation.
+	if err != nil {
+		// Propagate the offending part's error.
+		return err
+	}
+	// Require exactly one FREQ; the walker already rejects duplicates.
+	if !hasFreq {
+		// Report the missing frequency.
+		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE", Detail: "missing required FREQ"})
+	}
+	// Reject rules with two competing end conditions.
+	if hasUntil && hasCount {
+		// Report the mutually exclusive parts.
+		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE", Detail: "must not contain both UNTIL and COUNT"})
+	}
+	// Accept the original rule without expanding it.
+	return nil
+}
+
+// walkRRule returns an error for malformed or repeated parts in s, or the first
+// error returned by visit for a part.
+func walkRRule(s string, visit func(name, value string) error) error {
+	// Distinguish an empty rule from a malformed part in a nonempty rule.
+	if s == "" {
+		// Report that no rule was provided.
+		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE", Detail: "empty RRULE"})
+	}
+	// Track names already visited; RFC 5545 allows each part at most once.
+	seen := make(map[string]struct{})
+	// Visit parts in input order without allocating a slice of them.
+	for part := range strings.SplitSeq(s, ";") {
+		// Split the part at its name/value delimiter.
+		name, value, ok := strings.Cut(part, "=")
+		// Require one delimiter and a nonempty name and value.
+		if !ok || name == "" || value == "" || strings.Contains(value, "=") {
+			// Report the malformed part.
+			return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE part", Value: part, Detail: "expected name=value"})
+		}
+		// Check for a previous part with the same name.
+		if _, duplicate := seen[name]; duplicate {
+			// Report the repeated part before it can override a value.
+			return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "RRULE part", Value: name, Detail: "duplicate part"})
+		}
+		// Record this name before visiting the next part.
+		seen[name] = struct{}{}
+		// Apply the event or timezone checks for this part.
+		if err := visit(name, value); err != nil {
+			// Preserve the specific validation error.
+			return err
 		}
 	}
-	// If FREQ is not present, return an error.
-	if !hasFreq {
-		return tserr.InvalidFormat("RRULE missing required FREQ")
-	}
-	// If UNTIL and COUNT are both present, return an error.
-	if hasUntil && hasCount {
-		return tserr.InvalidFormat("RRULE must not contain both UNTIL and COUNT")
-	}
-	// Return nil if all checks pass to indicate a valid RRULE.
+	// Confirm that each part was visited successfully.
 	return nil
+}
+
+// isPositiveRRuleInteger reports whether s contains only ASCII digits and at
+// least one nonzero digit.
+func isPositiveRRuleInteger(s string) bool {
+	// Track whether the digits encode a nonzero value.
+	var nonzero bool
+	// Inspect every byte without converting the number.
+	for i := range len(s) {
+		// Read the next candidate digit.
+		digit := s[i]
+		// Reject anything other than ASCII decimal digits.
+		if digit < '0' || digit > '9' {
+			// Reject signs, whitespace, and nondecimal input.
+			return false
+		}
+		// Record whether any digit makes the integer positive.
+		nonzero = nonzero || digit != '0'
+	}
+	// Reject both the empty string and all-zero values.
+	return nonzero
 }
