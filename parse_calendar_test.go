@@ -1,52 +1,53 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tsicsparser_test
 
-// Import necessary packages for testing the tsicsparser package.
+// Import packages for in-memory inputs, golden fixtures, and parser assertions.
 import (
+	"os"      // Import the os package to open the read-only calendar fixture.
 	"strings" // Import the strings package to work with string manipulation functions.
 	"testing" // Import the testing package to write unit tests for the tsicsparser package.
 	"time"    // Import the time package to work with date and time values in the tests.
 
 	"github.com/thorsphere/tserr"       // Import the tserr package to handle error reporting and formatting in the tests.
 	"github.com/thorsphere/tsfio"       // Import the tsfio package to handle file input/output operations in the tests.
-	"github.com/thorsphere/tsicsparser" // Import the tsicsparser package to test the parseTimezone function.
+	"github.com/thorsphere/tsicsparser" // Import the tsicsparser package to test calendar parsing.
 )
 
-// TestParseProdId tests the parseProdId function by providing a sample product identifier string
-// and verifying that the parsed output matches the expected values. It ensures that the parser
-// correctly extracts the registered flag, organization, product, and language components from
-// the product identifier string.
+// TestParseProdId checks the fields returned for both supported registration flags.
 func TestParseProdId(t *testing.T) {
-	// Define the expected components of the product identifier.
-	r := "+"
-	o := "Thorsphere"
-	p := "tsicsparser"
-	l := "en"
-	// Define a sample product identifier string to test the parseProdId function.
-	pid := r + "//" + o + "//" + p + "//" + l
-	// Call the parseProdId function to parse the product identifier string.
-	prodId, err := tsicsparser.ParseProdId(pid)
-	// If there is an error during parsing, report it and stop the test.
-	if err != nil {
-		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "ParseProdId", Fn: pid, Err: err}))
+	// Exercise registered and unregistered identifiers with fixed expected fields.
+	tests := []struct {
+		name       string // The registration scenario.
+		input      string // The product identifier value.
+		registered bool   // Whether the identifier is registered.
+	}{
+		{name: "registered", input: "+//Thorsphere//tsicsparser//en", registered: true},
+		{name: "unregistered", input: "-//Thorsphere//tsicsparser//en"},
 	}
-	// Check if the parsed product identifier is registered (the first component should be "+").
-	if !prodId.Registered {
-		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "ParseProdId", Fn: pid, Err: tserr.InvalidFormat("Expected registered ProdID")}))
-	}
-	// Check if the organization field matches the expected value.
-	if prodId.Organisation != o {
-		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "ParseProdId", Fn: prodId.Organisation, Err: tserr.InvalidFormat("Unexpected Organisation")}))
-	}
-	// Check if the product field matches the expected value.
-	if prodId.Product != p {
-		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "ParseProdId", Fn: prodId.Product, Err: tserr.InvalidFormat("Unexpected Product")}))
-	}
-	// Check if the language field matches the expected value.
-	if prodId.Language != l {
-		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "ParseProdId", Fn: prodId.Language, Err: tserr.InvalidFormat("Unexpected Language")}))
+	// Compare each parsed identifier as a whole.
+	for _, tt := range tests {
+		// Report failures under the registration scenario.
+		t.Run(tt.name, func(t *testing.T) {
+			// Parse the identifier text.
+			got, err := tsicsparser.ParseProdId(tt.input)
+			// Stop if the parser rejected the supported format.
+			if err != nil {
+				// Report the unexpected error.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "ParseProdId", Err: err}))
+			}
+			// Construct the expected structured identifier.
+			want := tsicsparser.ProdId{Registered: tt.registered, Organisation: "Thorsphere", Product: "tsicsparser", Language: "en"}
+			// Compare all fields without relying on the formatter under test.
+			if got != want {
+				// Report both structured values.
+				t.Errorf("ParseProdId(%q) = %#v; want %#v", tt.input, got, want)
+			}
+		})
 	}
 }
 
@@ -77,196 +78,64 @@ func TestParseProdIdErr(t *testing.T) {
 	}
 }
 
-// TestParseCalendarErr tests the ParseCalendarErr function.
-// It defines a set of test cases with invalid calendar input strings
-// to ensure that it correctly returns errors for malformed input.
-// Each subtest targets a distinct early-return error path.
+// TestParseCalendarErr checks diagnostics for malformed or incomplete calendars.
 func TestParseCalendarErr(t *testing.T) {
+	// Share the valid required properties when they are not the fault under test.
+	const (
+		begin = "BEGIN:VCALENDAR\n"                       // The opening calendar marker.
+		prod  = "PRODID:+//Thorsphere//tsicsparser//en\n" // A valid structured product identifier.
+		head  = begin + "VERSION:2.0\n" + prod            // A calendar with both required fields.
+		end   = "END:VCALENDAR\n"                         // The closing calendar marker.
+	)
+	// Cover calendar structure, required fields, and deferred event errors.
 	tests := []struct {
-		name  string
-		input string
+		name    string // The malformed calendar scenario.
+		input   string // The complete test stream.
+		wantErr string // The diagnostic substring identifying the failure.
 	}{
-		// Tests the parsing of a calendar that is missing the required PRODID field.
-		// It verifies that the parser correctly identifies the missing field.
-		{name: "missing PRODID", input: "BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR"},
-		// Tests the parsing of a calendar that is missing the required VERSION field.
-		// It verifies that the parser correctly identifies the missing field.
-		{name: "missing VERSION", input: "BEGIN:VCALENDAR\nPRODID:-//Thorsphere//tsicsparser//en\nEND:VCALENDAR"},
-		// Tests that a second BEGIN:VCALENDAR appearing before the first END:VCALENDAR is rejected,
-		// rather than silently parsed as part of the outer calendar.
-		{name: "nested BEGIN:VCALENDAR should be rejected", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en\n" +
-			"BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//inner//en\n" +
-			"END:VCALENDAR\n" +
-			"END:VCALENDAR"},
-		// Tests the splitKeyValue error branch: a line inside VCALENDAR
-		// that has no colon cannot be split into a key/value pair, so
-		// splitKeyValue returns an error which parseCalendar propagates.
-		{name: "splitKeyValue error", input: "BEGIN:VCALENDAR\n" +
-			"NOCOLONLINE\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en\n" +
-			"END:VCALENDAR"},
-		// Tests the parseProdID error branch: a PRODID value with fewer
-		// than the required four "//"-delimited components is rejected by
-		// parseProdID, and parseCalendar propagates the error.
-		{name: "parseProdID error", input: "BEGIN:VCALENDAR\n" +
-			"PRODID:+//Thorsphere//tsicsparser\n" +
-			"VERSION:2.0\n" +
-			"END:VCALENDAR"},
-		// Tests the collectRawBlock error branch: a line inside a VEVENT
-		// block that has no colon cannot be split into a key/value pair,
-		// so splitKeyValue (called from collectRawBlock) returns an
-		// error which parseCalendar propagates via the
-		// "if err != nil { return nil, err }" arm of the BEGIN:VEVENT
-		// case.
-		{name: "collectRawBlock error", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en\n" +
-			"BEGIN:VEVENT\n" +
-			"NOCOLONLINE\n" +
-			"END:VEVENT\n" +
-			"END:VCALENDAR"},
-		// Tests the parseTimezone error branch: an END:DAYLIGHT inside a
-		// VTIMEZONE with no matching BEGIN:DAYLIGHT makes parseTimezone
-		// return "END:DAYLIGHT without matching BEGIN:DAYLIGHT", which
-		// parseCalendar propagates via the
-		// "if err != nil { return nil, err }" arm of the BEGIN:VTIMEZONE
-		// case.
-		{name: "parseTimezone error", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en\n" +
-			"BEGIN:VTIMEZONE\n" +
-			"TZID:US-Eastern\n" +
-			"END:DAYLIGHT\n" +
-			"END:VTIMEZONE\n" +
-			"END:VCALENDAR"},
-		// Tests the unexpected END:VEVENT error branch: an END:VEVENT
-		// line appearing at the VCALENDAR level with no matching
-		// BEGIN:VEVENT is rejected by the "case END -> VEVENT" arm of
-		// parseCalendar's switch.
-		{name: "unexpected END:VEVENT", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en\n" +
-			"END:VEVENT\n" +
-			"END:VCALENDAR"},
-		// Tests the unexpected END:VTIMEZONE error branch: an
-		// END:VTIMEZONE line appearing at the VCALENDAR level with no
-		// matching BEGIN:VTIMEZONE is rejected by the
-		// "case END -> VTIMEZONE" arm of parseCalendar's switch.
-		{name: "unexpected END:VTIMEZONE", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en\n" +
-			"END:VTIMEZONE\n" +
-			"END:VCALENDAR"},
-		// Tests the unknown sub-component error branch: a BEGIN:VTODO
-		// (an unrecognized sub-component) triggers the default arm of
-		// the inner BEGIN switch, which calls collectRawBlock to consume
-		// the block. A line inside the VTODO body that has no colon
-		// makes splitKeyValue (called from collectRawBlock) return an
-		// error, which parseCalendar propagates via the
-		// "if _, err := collectRawBlock(...); err != nil { return nil, err }"
-		// arm.
-		{name: "unknown sub-component collectRawBlock error", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en\n" +
-			"BEGIN:VTODO\n" +
-			"NOCOLONLINE\n" +
-			"END:VTODO\n" +
-			"END:VCALENDAR"},
-		// Tests the parseBufferedEvents error branch at END:VCALENDAR:
-		// a VEVENT block with no DTSTART is buffered during pass 1, and
-		// when parseCalendar reaches END:VCALENDAR it calls
-		// parseBufferedEvents for pass 2. parseEvent rejects the
-		// reconstructed block with "missing required DTSTART in VEVENT",
-		// and parseCalendar propagates that error via the
-		// "if err := parseBufferedEvents(...); err != nil { return nil, err }"
-		// arm of the case "VCALENDAR" END branch.
-		{name: "parseBufferedEvents error at END:VCALENDAR", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en\n" +
-			"BEGIN:VEVENT\n" +
-			"SUMMARY:Test\n" +
-			"END:VEVENT\n" +
-			"END:VCALENDAR"},
-		// Tests the unexpected END:<other> error branch: an END:VALARM
-		// line appearing at the VCALENDAR level (no matching
-		// BEGIN:VALARM) is not VEVENT, VTIMEZONE, or VCALENDAR, so it
-		// falls through to the default arm of the inner END switch and
-		// is rejected with "Unexpected END:VALARM".
-		{name: "unexpected END:VALARM", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en\n" +
-			"END:VALARM\n" +
-			"END:VCALENDAR"},
-		// Tests the EOF !calStarted branch: the stream ends without
-		// ever seeing BEGIN:VCALENDAR, so the post-loop
-		// "if !calStarted { return nil, tserr.NotFound(...) }" arm
-		// fires. Every line before BEGIN:VCALENDAR is skipped by the
-		// "if !calStarted { ... continue }" guard, so calStarted stays
-		// false and the loop exits at EOF.
-		{name: "EOF without BEGIN:VCALENDAR", input: "VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en"},
-		// Tests the EOF parseBufferedEvents branch: a VEVENT block is
-		// fully collected during pass 1 (END:VEVENT present) but the
-		// stream ends before END:VCALENDAR. The post-loop
-		// "if err := parseBufferedEvents(...); err != nil { return nil, err }"
-		// arm fires because the buffered event has no DTSTART, so
-		// parseEvent returns "missing required DTSTART in VEVENT".
-		// This is distinct from "parseBufferedEvents error at
-		// END:VCALENDAR", which exercises the same parseEvent failure
-		// via the END:VCALENDAR path rather than the EOF path.
-		{name: "EOF parseBufferedEvents error", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en\n" +
-			"BEGIN:VEVENT\n" +
-			"SUMMARY:Test\n" +
-			"END:VEVENT"},
-		// Tests the EOF validateRequiredFields branch: the stream ends
-		// before END:VCALENDAR with no events (so parseBufferedEvents
-		// succeeds) but PRODID is missing, so the post-loop
-		// "if err := cal.validateRequiredFields(); err != nil { return nil, err }"
-		// arm fires. This is distinct from "missing PRODID", which
-		// exercises the same validation failure via the END:VCALENDAR
-		// path rather than the EOF path.
-		{name: "EOF missing PRODID", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0"},
-		// Tests the EOF final-fallback branch: the stream ends before
-		// END:VCALENDAR, but calStarted is true, no events were
-		// buffered, and all required fields are present — so every
-		// preceding post-loop guard is skipped and the final
-		// "return nil, tserr.InvalidFormat(\"Unexpected end of input while parsing calendar\")"
-		// fires.
-		{name: "EOF unexpected end of input", input: "BEGIN:VCALENDAR\n" +
-			"VERSION:2.0\n" +
-			"PRODID:+//Thorsphere//tsicsparser//en"},
+		{name: "missing PRODID", input: begin + "VERSION:2.0\n" + end, wantErr: "missing required PRODID"},
+		{name: "missing VERSION", input: begin + prod + end, wantErr: "missing required VERSION"},
+		{name: "nested BEGIN:VCALENDAR", input: head + head + end + end, wantErr: "nested VCALENDAR"},
+		{name: "property without colon", input: head + "NOCOLONLINE\n" + end, wantErr: "missing ':' separator"},
+		{name: "malformed PRODID", input: begin + "VERSION:2.0\nPRODID:+//Thorsphere//tsicsparser\n" + end, wantErr: "expected at least four components"},
+		{name: "event property without colon", input: head + "BEGIN:VEVENT\nNOCOLONLINE\nEND:VEVENT\n" + end, wantErr: "missing ':' separator"},
+		{name: "timezone with stray END:DAYLIGHT", input: head + "BEGIN:VTIMEZONE\nTZID:US-Eastern\nEND:DAYLIGHT\nEND:VTIMEZONE\n" + end, wantErr: "expected END:VTIMEZONE"},
+		{name: "unexpected END:VEVENT", input: head + "END:VEVENT\n" + end, wantErr: "missing matching BEGIN:VEVENT"},
+		{name: "unexpected END:VTIMEZONE", input: head + "END:VTIMEZONE\n" + end, wantErr: "missing matching BEGIN:VTIMEZONE"},
+		{name: "unsupported component property without colon", input: head + "BEGIN:VTODO\nNOCOLONLINE\nEND:VTODO\n" + end, wantErr: "missing ':' separator"},
+		{name: "event without DTSTART", input: head + "BEGIN:VEVENT\nSUMMARY:Test\nEND:VEVENT\n" + end, wantErr: "missing required DTSTART"},
+		{name: "unexpected END:VALARM", input: head + "END:VALARM\n" + end, wantErr: "unexpected component end"},
+		{name: "EOF without BEGIN:VCALENDAR", input: "VERSION:2.0\n" + prod, wantErr: "BEGIN:VCALENDAR"},
+		{name: "EOF with event without DTSTART", input: head + "BEGIN:VEVENT\nSUMMARY:Test\nEND:VEVENT\n", wantErr: "missing required DTSTART"},
+		{name: "EOF missing PRODID", input: begin + "VERSION:2.0\n", wantErr: "missing required PRODID"},
+		{name: "EOF unexpected end of input", input: head, wantErr: "unexpected end of input"},
+		{name: "parameterized calendar opener", wantErr: "component marker cannot have parameters", input: "BEGIN;X-EXAMPLE=foo:VCALENDAR\n"},
+		{name: "parameterized calendar closer", wantErr: "component marker requires a name and no parameters", input: "BEGIN:VCALENDAR\nEND;X-EXAMPLE=foo:VCALENDAR\n"},
+		{name: "empty component name", wantErr: "component marker requires a name and no parameters", input: "BEGIN:VCALENDAR\nBEGIN:\nEND:\n"},
+		{name: "malformed property parameter", wantErr: "expected name=value", input: "BEGIN:VCALENDAR\nNAME;LANGUAGE:Example\n"},
 	}
-	// Iterate over the test cases and run each one as a subtest.
+	// Check each error independently.
 	for _, tt := range tests {
+		// Identify the malformed calendar in the test output.
 		t.Run(tt.name, func(t *testing.T) {
-
-			// Create a new ICSScanner to read the input string.
-			s := tsicsparser.NewICSScanner(strings.NewReader(tt.input), "test")
-			// Call the ParseCalendar function to parse the calendar input string.
-			_, err := tsicsparser.ParseCalendar(s)
-			// Check if the error is nil, indicating that the parser did not detect the missing PRODID field.
+			// Use the public entry point to check the reported diagnostic.
+			_, err := tsicsparser.Parse(strings.NewReader(tt.input), tt.name)
+			// Require an error for this input.
 			if err == nil {
-				// If the error is nil, it means that the parser did not detect the error.
-				// Therefore, we call t.Fatal to indicate that the test has failed and provide an appropriate error message.
-				t.Fatal(tserr.NilFailed(tt.name))
+				// Report acceptance of the malformed calendar.
+				t.Fatal(tserr.NilFailed("Parse"))
 			}
-		},
-		)
+			// Reject errors from unrelated parsing paths.
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				// Report the differing diagnostic.
+				t.Errorf("Parse error = %v; want an error containing %q", err, tt.wantErr)
+			}
+		})
 	}
 }
 
-// TestParseCalendarEventBeforeTimezone tests the parsing of a calendar event that
-// appears before its associated timezone definition.
-// It ensures that the parser correctly resolves the event's start time based
-// on the timezone information provided later in the input.
+// TestParseCalendarEventBeforeTimezone checks both endpoints of an event
+// whose timezone definition occurs later in the stream.
 func TestParseCalendarEventBeforeTimezone(t *testing.T) {
 	// VEVENT appears BEFORE its VTIMEZONE. Pre-fix this failed with
 	// "no rules in timezone"; post-fix the event resolves correctly.
@@ -315,6 +184,81 @@ func TestParseCalendarEventBeforeTimezone(t *testing.T) {
 		// Report an error if the actual start time does not match the expected time.
 		t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "event start", Actual: cal.Events[0].Start.Format(time.RFC3339), Want: want.Format(time.RFC3339)}))
 	}
+	// Check that DTEND resolves against the same late declaration.
+	wantEnd := time.Date(2025, time.January, 2, 16, 0, 0, 0, time.UTC)
+	// Compare the converted end instant.
+	if got := cal.Events[0].End; !got.Equal(wantEnd) {
+		// Report a mismatch without relying on debug rendering.
+		t.Errorf("end = %v; want %v", got, wantEnd)
+	}
+}
+
+// TestParseCalendarTimezoneIDs checks duplicate detection and exact TZID matching.
+func TestParseCalendarTimezoneIDs(t *testing.T) {
+	// Build a calendar with a second-precision timezone declared after its event.
+	const (
+		head = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Example//Calendar//EN\n" +
+			"BEGIN:VEVENT\nDTSTART;TZID=\"Region,East\":20250309T120000\n" +
+			"DTEND;TZID=\"Region,East\":20250309T130000\nEND:VEVENT\n" +
+			"BEGIN:VTIMEZONE\nTZID:Region\\,East\nBEGIN:STANDARD\nDTSTART;VALUE=DATE-TIME:20250309T020000\n" +
+			"TZOFFSETFROM:-050030\nTZOFFSETTO:-050030\nEND:STANDARD\nEND:VTIMEZONE\n" // The first definition, at UTC-05:00:30.
+		tail = "\nBEGIN:STANDARD\nDTSTART:20250309T020000\n" +
+			"TZOFFSETFROM:+0100\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE\nEND:VCALENDAR\n" // The second definition, at UTC+01:00.
+	)
+	// Cover two spellings that decode to the same ID and one distinct casing.
+	tests := []struct {
+		name    string // The scenario under test.
+		id      string // The second TZID as it appears in the stream.
+		wantErr bool   // Whether the second definition is a duplicate.
+	}{
+		{name: "same spelling", id: `Region\,East`, wantErr: true},
+		{name: "same decoded ID", id: "Region,East", wantErr: true},
+		{name: "case-sensitive ID", id: `region\,East`},
+	}
+	// Check each second declaration in isolation.
+	for _, tt := range tests {
+		// Identify the case in the test output.
+		t.Run(tt.name, func(t *testing.T) {
+			// Parse the calendar through the public entry point.
+			input := head + "BEGIN:VTIMEZONE\nTZID:" + tt.id + tail
+			// Resolve the event only after reading the timezone definitions.
+			cal, err := tsicsparser.Parse(strings.NewReader(input), tt.name)
+			// Reject duplicate definitions even if their encoded spellings differ.
+			if tt.wantErr {
+				// Require the duplicate diagnostic rather than an unrelated parse error.
+				if err == nil {
+					// Report that an ambiguous calendar was accepted.
+					t.Fatal(tserr.NilFailed("Parse"))
+				}
+				// Check that parsing failed because of the repeated identifier.
+				if !strings.Contains(err.Error(), "duplicate timezone identifier") {
+					// Report the unexpected diagnostic.
+					t.Errorf("Parse error = %v; want a duplicate timezone identifier error", err)
+				}
+				// No event should be resolved from an ambiguous calendar.
+				return
+			}
+			// Distinct case-sensitive IDs should parse successfully.
+			if err != nil {
+				// Report the unexpected error.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Parse", Err: err}))
+			}
+			// Require both timezone definitions and the event before checking the time.
+			if len(cal.Timezones) != 2 || len(cal.Events) != 1 {
+				// Report the unexpected calendar shape.
+				t.Fatalf("got %d timezones and %d events; want 2 timezones and 1 event", len(cal.Timezones), len(cal.Events))
+			}
+			// Use the offset from the exact match, including its 30 seconds.
+			wantStart := time.Date(2025, time.March, 9, 17, 0, 30, 0, time.UTC)
+			// Apply the same offset to the event's separate end date-time.
+			wantEnd := time.Date(2025, time.March, 9, 18, 0, 30, 0, time.UTC)
+			// Check that both endpoints used the exact TZID match.
+			if event := cal.Events[0]; event.Start != wantStart || event.End != wantEnd {
+				// Report both converted UTC endpoints.
+				t.Errorf("event times = %v to %v; want %v to %v", event.Start, event.End, wantStart, wantEnd)
+			}
+		})
+	}
 }
 
 // TestParseCal tests the parsing of a calendar from an ICS file.
@@ -323,14 +267,20 @@ func TestParseCalendarEventBeforeTimezone(t *testing.T) {
 func TestParseCal(t *testing.T) {
 	// Define the path to the ICS file that will be used for testing.
 	fn := "testdata/cal.ics"
-	// Open the ICS file for reading using the tsfio package, which provides file handling utilities.
-	f, e := tsfio.OpenFile(tsfio.Filename(fn))
+	// Open the existing fixture without creating or modifying it.
+	f, e := os.Open(fn)
 	// If there is an error opening the file, we report it and stop the test.
 	if e != nil {
 		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "OpenFile", Fn: fn, Err: e}))
 	}
-	// Ensure the file is closed after the test completes to avoid resource leaks.
-	defer f.Close()
+	// Close the fixture after testing, even on failure.
+	t.Cleanup(func() {
+		// Check the reader's close result.
+		if err := f.Close(); err != nil {
+			// Report a failure to close the fixture.
+			t.Error(tserr.Op(&tserr.OpArgs{Op: "Close", Fn: fn, Err: err}))
+		}
+	})
 	// Create a new ICSScanner to read from the opened file.
 	s := tsicsparser.NewICSScanner(f, fn)
 	// Call the ParseCalendar function to parse the calendar data from the scanner.
@@ -343,105 +293,173 @@ func TestParseCal(t *testing.T) {
 	if err := s.Err(); err != nil {
 		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "Scan", Fn: fn, Err: err}))
 	}
-	// Evaluate the parsed timezone against the golden file to ensure correctness.
+	// Compare the full calendar rendering with the golden fixture.
 	if err := tsfio.EvalGoldenFile(&tsfio.Testcase{Name: "cal", Data: cal.String()}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// TestParseCalendarName tests the parsing of a calendar with a NAME field.
-// It verifies that the parser correctly extracts the calendar name from the input string.
+// TestParseCalendarName checks property parameters, TEXT decoding, and NAME precedence.
 func TestParseCalendarName(t *testing.T) {
-	// Define tests for different calendar name scenarios, including cases with NAME and SUMMARY fields.
+	// Use the same required properties in every calendar.
+	const header = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:+//Thorsphere//tsicsparser//en\n"
+	// Vary only the optional properties affecting the display name.
 	tests := []struct {
-		name  string
-		input string
+		name       string // The naming scenario.
+		properties string // The additional calendar-level properties.
+		want       string // The expected display name.
 	}{
-		{ // Test case with a NAME field, expecting the calendar name to be "Standard Name".
-			name: "Standard Name",
-			input: "BEGIN:VCALENDAR\n" +
-				"VERSION:2.0\n" +
-				"PRODID:+//Thorsphere//tsicsparser//en\n" +
-				"NAME:Standard Name\n" +
-				"SUMMARY:Legacy Summary\n" +
-				"END:VCALENDAR",
-		},
-		{ // Test case with only a SUMMARY field, expecting the name to be derived from the SUMMARY.
-			name: "Legacy Summary",
-			input: "BEGIN:VCALENDAR\n" +
-				"VERSION:2.0\n" +
-				"PRODID:+//Thorsphere//tsicsparser//en\n" +
-				"SUMMARY:Legacy Summary\n" +
-				"END:VCALENDAR",
-		},
-		{ // Test case with no NAME or SUMMARY fields, expecting an empty name.
-			name: "",
-			input: "BEGIN:VCALENDAR\n" +
-				"VERSION:2.0\n" +
-				"PRODID:+//Thorsphere//tsicsparser//en\n" +
-				"X-WR-CALNAME:My Calendar\n" +
-				"END:VCALENDAR",
-		},
+		{name: "NAME before SUMMARY", properties: "NAME:Standard Name\nSUMMARY:Legacy Summary\n", want: "Standard Name"},
+		{name: "parameterized NAME after SUMMARY", properties: "SUMMARY:Legacy Summary\n" +
+			`NAME;ALTREP="https://example.test/name";LANGUAGE=en:Rates\, Markets` + "\n", want: "Rates, Markets"},
+		{name: "empty NAME before SUMMARY", properties: "NAME:\nSUMMARY:Legacy Summary\n"},
+		{name: "empty NAME after SUMMARY", properties: "SUMMARY:Legacy Summary\nNAME:\n"},
+		{name: "parameterized legacy SUMMARY", properties: `SUMMARY;LANGUAGE=en:Rates\; Markets` + "\n", want: "Rates; Markets"},
+		{name: "proprietary name is ignored", properties: "X-WR-CALNAME:My Calendar\n"},
 	}
-	// Iterate over the test cases and run each one as a subtest.
+	// Parse each naming scenario independently.
 	for _, tt := range tests {
-		// Run each test case as a subtest to isolate failures and provide better reporting.
+		// Report failures under the scenario name.
 		t.Run(tt.name, func(t *testing.T) {
-			// Create a new ICSScanner to read the input string.
-			s := tsicsparser.NewICSScanner(strings.NewReader(tt.input), "test")
-			// Call the ParseCalendar function to parse the calendar input string.
-			cal, err := tsicsparser.ParseCalendar(s)
-			// If there is an error during parsing, report it and stop the test.
+			// Parse the complete calendar using the public API.
+			cal, err := tsicsparser.Parse(strings.NewReader(header+tt.properties+"END:VCALENDAR"), tt.name)
+			// Stop if valid calendar metadata was rejected.
 			if err != nil {
-				// Report an error if there was an issue parsing the calendar.
-				t.Fatal(tserr.Op(&tserr.OpArgs{Op: "ParseCalendar", Err: err}))
+				// Report the parse error.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Parse", Err: err}))
 			}
-			// Check if the parsed calendar name matches the expected name for the test case.
-			if cal.Name != tt.name {
-				// Report an error if the actual calendar name does not match the expected name.
-				t.Fatal(tserr.EqualStr(&tserr.EqualStrArgs{
-					Var: "Name", Actual: cal.Name, Want: tt.name,
-				}))
+			// Check both the decoded text and property precedence.
+			if cal.Name != tt.want {
+				// Report the unexpected display name.
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Name", Actual: cal.Name, Want: tt.want}))
 			}
 		})
 	}
 }
 
-// TestCollectRawBlockErrors tests the collectRawBlock function with
-// various malformed inputs to ensure that it correctly identifies and
-// reports structural errors. Each test case is designed to trigger a
-// specific error condition in the CollectRawBlock function:
-//   - a line that cannot be split into a key-value pair (no colon),
-//   - an END:<other> at depth 0 with no matching BEGIN (unexpected END),
-//   - EOF before the matching END:<block> (NotFound).
-func TestCollectRawBlockErrors(t *testing.T) {
-	// Define a slice of test cases, each containing a name and an input
-	// string representing a malformed VEVENT body in ICS format. The
-	// "BEGIN:VEVENT" line is consumed by the caller (mirroring
-	// parseCalendar), so each body starts directly with the first
-	// property line.
+// TestParseCalendarComponents checks nested component boundaries and skipped fields.
+func TestParseCalendarComponents(t *testing.T) {
+	// Keep required calendar properties fixed across component scenarios.
+	const header = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Example//Calendar//EN\n"
+	// Exercise skipped calendar components and subcomponents of buffered events.
 	tests := []struct {
-		name  string
-		input string
+		name    string // The component scenario.
+		body    string // The component lines inside the calendar.
+		wantErr string // The expected diagnostic substring, if any.
 	}{
-		{
-			// A line with no colon cannot be split into a key-value pair
-			// by splitKeyValue, so collectRawBlock returns that error.
-			name:  "invalid_line_no_colon",
-			input: "DTSTART:20250101T120000Z\nSUMMARY-Test\nEND:VEVENT",
-		},
-		{
-			// An END:<other> at depth 0 (no matching BEGIN:<other>) is a
-			// structural error: "unexpected END:VTODO inside VEVENT".
-			name:  "unexpected_end_other",
-			input: "DTSTART:20250101T120000Z\nEND:VTODO",
-		},
-		{
-			// EOF before the matching END:VEVENT. The stream ends without
-			// the close tag, so collectRawBlock returns NotFound.
-			name:  "missing_END_VEVENT",
-			input: "DTSTART:20250101T120000Z\nSUMMARY:Test",
-		},
+		{name: "well-formed VTODO and VALARM", body: "BEGIN:VTODO\nNAME:Ignored\nEND:VTODO\n" +
+			"BEGIN:VEVENT\nDTSTART:20250101T120000Z\nSUMMARY:Kept\nBEGIN:VALARM\nSUMMARY:Ignored\nEND:VALARM\nEND:VEVENT\n"},
+		{name: "mismatched nested end in skipped VTODO", body: "BEGIN:VTODO\nBEGIN:VALARM\nEND:VJOURNAL\nEND:VTODO\n", wantErr: "expected END:VALARM"},
+		{name: "crossed ends in buffered event", body: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nBEGIN:VALARM\nEND:VEVENT\nEND:VALARM\nEND:VEVENT\n", wantErr: "expected END:VALARM"},
+		{name: "calendar nested in skipped VTODO", body: "BEGIN:VTODO\nBEGIN:VCALENDAR\nEND:VCALENDAR\nEND:VTODO\n", wantErr: "nested VCALENDAR"},
+		{name: "parameterized marker in skipped VTODO", body: "BEGIN:VTODO\nBEGIN;X-EXAMPLE=foo:VALARM\nEND;X-EXAMPLE=foo:VALARM\nEND:VTODO\n", wantErr: "component marker requires a name and no parameters"},
+	}
+	// Test each component stream independently.
+	for _, tt := range tests {
+		// Report failures under the component scenario.
+		t.Run(tt.name, func(t *testing.T) {
+			// Parse through the public entry point to exercise both passes.
+			cal, err := tsicsparser.Parse(strings.NewReader(header+tt.body+"END:VCALENDAR"), tt.name)
+			// Verify malformed inputs fail for the intended structural reason.
+			if tt.wantErr != "" {
+				// Require a diagnostic instead of silently skipping the malformed block.
+				if err == nil {
+					// Report that the block was accepted.
+					t.Fatal(tserr.NilFailed("Parse"))
+				}
+				// Confirm the diagnostic identifies the broken marker.
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					// Report a failure from the wrong parser path.
+					t.Errorf("Parse error = %v; want an error containing %q", err, tt.wantErr)
+				}
+				// Do not inspect calendar contents after an expected error.
+				return
+			}
+			// Stop if a supported calendar with skipped components was rejected.
+			if err != nil {
+				// Report the unexpected error.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Parse", Err: err}))
+			}
+			// Verify that no skipped properties were promoted to the enclosing component.
+			if cal.Name != "" || len(cal.Events) != 1 || cal.Events[0].Summary != "Kept" {
+				// Report the actual metadata and event fields.
+				t.Errorf("got calendar name %q and events %#v; want no name and one event with summary %q", cal.Name, cal.Events, "Kept")
+			}
+		})
+	}
+}
+
+// TestCalendarString checks that non-printable metadata is rendered without losing rows.
+func TestCalendarString(t *testing.T) {
+	// Exercise values from both the calendar and product identifier tables.
+	tests := []struct {
+		name string               // The rendering scenario.
+		cal  tsicsparser.Calendar // The calendar to render.
+		want string               // The display value that must remain in the table.
+	}{
+		{name: "printable name", cal: tsicsparser.Calendar{Name: "Rates, Markets"}, want: "Rates, Markets"},
+		{name: "calendar name with newline", cal: tsicsparser.Calendar{Name: "Rates\nMarkets"}, want: `"Rates\nMarkets"`},
+		{name: "product identifier with newline", cal: tsicsparser.Calendar{ProdId: tsicsparser.ProdId{Product: "Rates\nMarkets"}}, want: `"Rates\nMarkets"`},
+	}
+	// Render each calendar independently.
+	for _, tt := range tests {
+		// Identify the field and value type in the test output.
+		t.Run(tt.name, func(t *testing.T) {
+			// Render without changing the original field value.
+			got := tt.cal.String()
+			// Require the printable or escaped display value.
+			if !strings.Contains(got, tt.want) {
+				// Report the output with the missing value.
+				t.Errorf("Calendar.String() = %q; want it to contain %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestParseCalendarFirstCalendar checks that Parse returns the first calendar in a stream.
+func TestParseCalendarFirstCalendar(t *testing.T) {
+	// Give the first calendar an identifiable name.
+	const first = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Example//Calendar//EN\nNAME:First\nEND:VCALENDAR\n"
+	// Exercise both an immediate stream end and a subsequent calendar.
+	tests := []struct {
+		name string // The stream scenario.
+		tail string // The content after the first calendar.
+	}{
+		{name: "one calendar"},
+		{name: "two calendars", tail: "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Example//Calendar//EN\nNAME:Second\nEND:VCALENDAR\n"},
+	}
+	// Keep the first-calendar behavior independent of later components.
+	for _, tt := range tests {
+		// Report failures under the stream scenario.
+		t.Run(tt.name, func(t *testing.T) {
+			// Parse the first calendar without validating the remainder.
+			cal, err := tsicsparser.Parse(strings.NewReader(first+tt.tail), tt.name)
+			// Stop on an unexpected parse failure.
+			if err != nil {
+				// Report the unexpected error.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Parse", Err: err}))
+			}
+			// Verify that the first calendar is the result.
+			if cal.Name != "First" {
+				// Report the unexpected name.
+				t.Error(tserr.EqualStr(&tserr.EqualStrArgs{Var: "Name", Actual: cal.Name, Want: "First"}))
+			}
+		})
+	}
+}
+
+// TestCollectRawBlockErrors checks diagnostics for broken or unclosed blocks.
+func TestCollectRawBlockErrors(t *testing.T) {
+	// Supply bodies after an already consumed BEGIN:VEVENT marker.
+	tests := []struct {
+		name    string // The malformed block scenario.
+		input   string // The block body after BEGIN:VEVENT.
+		wantErr string // The diagnostic substring identifying the problem.
+	}{
+		{name: "property without colon", input: "SUMMARY-Test\nEND:VEVENT", wantErr: "missing ':' separator"},
+		{name: "unexpected end", input: "END:VTODO", wantErr: "expected END:VEVENT"},
+		{name: "missing outer end", input: "SUMMARY:Test", wantErr: "END:VEVENT"},
+		{name: "missing nested end", input: "BEGIN:VALARM\nACTION:DISPLAY", wantErr: "END:VALARM"},
 	}
 	// Iterate over each test case defined in the tests slice.
 	for _, tt := range tests {
@@ -449,13 +467,17 @@ func TestCollectRawBlockErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create a new ICSScanner with the test input string.
 			s := tsicsparser.NewICSScanner(strings.NewReader(tt.input), "test")
-			// Call the CollectRawBlock function with block "VEVENT" and
-			// check for errors.
+			// Consume the body of the event component.
 			_, err := tsicsparser.CollectRawBlock(s, "VEVENT")
-			// Check if the error is nil, which indicates that the parser
-			// did not catch the expected error.
+			// Require an error for the malformed block.
 			if err == nil {
-				t.Fatal(tserr.NilFailed(tt.name))
+				// Report acceptance of the malformed body.
+				t.Fatal(tserr.NilFailed("CollectRawBlock"))
+			}
+			// Ensure the diagnostic identifies the expected problem.
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				// Report the unexpected diagnostic.
+				t.Errorf("CollectRawBlock error = %v; want an error containing %q", err, tt.wantErr)
 			}
 		})
 	}
@@ -509,12 +531,7 @@ func TestParseBufferedEventsErr(t *testing.T) {
 }
 
 // TestParseCalendarIgnoresUnknownKeys tests that a non-X- prefixed
-// calendar-level property not handled by any case of parseCalendar's
-// outer switch is silently ignored via the
-// "continue // Ignore other keys." branch, rather than causing a parse
-// error or being misparsed. RFC 7986 adds properties (e.g. SOURCE,
-// REFRESH-INTERVAL, COLOR) that this package does not extract; they
-// must not break parsing.
+// calendar-level property such as COLOR does not affect the returned metadata.
 func TestParseCalendarIgnoresUnknownKeys(t *testing.T) {
 	input := "BEGIN:VCALENDAR\n" +
 		"VERSION:2.0\n" +
