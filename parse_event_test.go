@@ -1,6 +1,9 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tsicsparser_test
 
 // Import the necessary packages for testing, error handling, and string manipulation.
@@ -27,8 +30,14 @@ func TestParseEvent(t *testing.T) {
 	if e != nil {
 		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "OpenFile", Fn: fn, Err: e}))
 	}
-	// Ensure the file is closed after the test completes to avoid resource leaks.
-	defer f.Close()
+	// Close the fixture even if parsing or golden comparison fails.
+	t.Cleanup(func() {
+		// Report any failure to close the fixture.
+		if err := f.Close(); err != nil {
+			// Keep the filename in the diagnostic.
+			t.Error(tserr.Op(&tserr.OpArgs{Op: "Close", Fn: fn, Err: err}))
+		}
+	})
 	// Create a new ICSScanner to read from the opened file.
 	s := tsicsparser.NewICSScanner(f, fn)
 	// Use variables to hold the parsed event information.
@@ -73,9 +82,96 @@ func TestParseEvent(t *testing.T) {
 	if err := s.Err(); err != nil {
 		t.Fatal(tserr.Op(&tserr.OpArgs{Op: "Scan", Fn: fn, Err: err}))
 	}
-	// Evaluate the parsed timezone against the golden file to ensure correctness.
+	// Compare the parsed events and timezones with the golden file.
 	if err := tsfio.EvalGoldenFile(&tsfio.Testcase{Name: "event", Data: sb.String()}); err != nil {
+		// Report any comparison failure.
 		t.Fatal(err)
+	}
+}
+
+// TestParseEventProperties checks that Parse preserves year-one times and reads supported properties with parameters.
+func TestParseEventProperties(t *testing.T) {
+	// Reuse the calendar envelope for each event so both parsing passes are exercised.
+	const header = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Example//Calendar//EN\nBEGIN:VEVENT\n"
+	// Use the hour before Go's zero time to construct valid events ending at zero.
+	beforeZero := time.Date(0, time.December, 31, 23, 0, 0, 0, time.UTC)
+	// Use an ordinary start for testing that well-formed parameters do not hide property values.
+	ordinaryStart := time.Date(2025, time.January, 1, 12, 0, 0, 0, time.UTC)
+	// Verify explicit and computed ends separately from default ends.
+	tests := []struct {
+		name string            // The scenario under test.
+		body string            // The event properties in fixture order.
+		want tsicsparser.Event // The expected event after both parsing passes.
+	}{
+		{
+			name: "zero DATE-TIME start defaults to same instant",
+			body: "DTSTART:00010101T000000Z\n",
+		},
+		{
+			name: "zero DATE start defaults to next midnight",
+			body: "DTSTART;VALUE=DATE:00010101\n",
+			want: tsicsparser.Event{AllDay: true, End: time.Date(1, time.January, 2, 0, 0, 0, 0, time.UTC)},
+		},
+		{
+			name: "duration before zero start",
+			body: "DURATION:PT1H\nDTSTART:00010101T000000Z\n",
+			want: tsicsparser.Event{End: time.Date(1, time.January, 1, 1, 0, 0, 0, time.UTC)},
+		},
+		{
+			name: "explicit zero end before DTSTART",
+			body: "DTEND:00010101T000000Z\nDTSTART:00001231T230000Z\n",
+			want: tsicsparser.Event{Start: beforeZero},
+		},
+		{
+			name: "computed zero end after DTSTART",
+			body: "DTSTART:00001231T230000Z\nDURATION:PT1H\n",
+			want: tsicsparser.Event{Start: beforeZero},
+		},
+		{
+			name: "explicitly positive duration",
+			body: "DTSTART:20250101T120000Z\nDURATION:+PT1S\n",
+			want: tsicsparser.Event{Start: ordinaryStart, End: ordinaryStart.Add(time.Second)},
+		},
+		{
+			name: "parameterized TEXT and RRULE values",
+			body: "DTSTART:20250101T120000Z\n" +
+				`UID;X-SOURCE=feed:event\,1` + "\n" +
+				`SUMMARY;LANGUAGE=en:Rates\; Markets` + "\n" +
+				`LOCATION;ALTREP="https://example.test/a;b":Washington\, DC` + "\n" +
+				"RRULE;X-SOURCE=feed:FREQ=WEEKLY;BYDAY=WE,FR\n" +
+				"DESCRIPTION;LANGUAGE=en:Ignored\n",
+			want: tsicsparser.Event{
+				Uid:      "event,1",
+				Summary:  "Rates; Markets",
+				Location: "Washington, DC",
+				Start:    ordinaryStart,
+				End:      ordinaryStart,
+				RRule:    "FREQ=WEEKLY;BYDAY=WE,FR",
+			},
+		},
+	}
+	// Parse and check each fixture independently.
+	for _, tt := range tests {
+		// Isolate the failure to its event scenario.
+		t.Run(tt.name, func(t *testing.T) {
+			// Parse through the public API rather than calling the event parser directly.
+			cal, err := tsicsparser.Parse(strings.NewReader(header+tt.body+"END:VEVENT\nEND:VCALENDAR\n"), tt.name)
+			// Fail if a valid event is rejected.
+			if err != nil {
+				// Report the parse error before accessing the calendar.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Parse", Err: err}))
+			}
+			// Require exactly one event before comparing its fields.
+			if len(cal.Events) != 1 {
+				// Report an unexpected count, including accidental recurrence expansion.
+				t.Fatalf("got %d events; want 1", len(cal.Events))
+			}
+			// Compare the entire event, including the UTC representation of both times.
+			if got := cal.Events[0]; got != tt.want {
+				// Print the fields instead of using the event's human-readable table.
+				t.Errorf("event = %#v; want %#v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -87,7 +183,7 @@ func TestParseEvent(t *testing.T) {
 // time does not match the expected UTC value.
 func TestParseDTValue(t *testing.T) {
 	// Define a reusable US-Eastern timezone with DAYLIGHT and STANDARD rules
-	// matching the testdata/timezone.ics fixture, so that local-to-UTC
+	// matching the testdata/cal.ics fixture, so that local-to-UTC
 	// conversions exercise the same transition logic as the golden-file test.
 	useEastern := tsicsparser.Timezone{
 		TZID: "US-Eastern",
@@ -118,7 +214,7 @@ func TestParseDTValue(t *testing.T) {
 		want   time.Time
 	}{
 		{
-			// UTC-suffixed (Zulu) datetime: no conversion needed, TZID ignored.
+			// UTC-suffixed (Zulu) datetime: no conversion needed.
 			name:   "zulu datetime",
 			value:  "20250101T120000Z",
 			params: map[string]string{},
@@ -145,16 +241,6 @@ func TestParseDTValue(t *testing.T) {
 			tzs:    tsicsparser.Timezones{useEastern},
 			prop:   "DTEND",
 			want:   time.Date(2025, time.July, 4, 14, 0, 0, 0, time.UTC),
-		},
-		{
-			// Quoted TZID parameter values are stripped by SplitKeyParams before
-			// reaching ParseDTValue, so the bare (unquoted) TZID is used here.
-			name:   "TZID local time with bare value (quotes already stripped)",
-			value:  "20250102T100000",
-			params: map[string]string{"TZID": "US-Eastern"},
-			tzs:    tsicsparser.Timezones{useEastern},
-			prop:   "DTSTART",
-			want:   time.Date(2025, time.January, 2, 15, 0, 0, 0, time.UTC),
 		},
 	}
 	// Run each test case as a subtest for clearer failure attribution.
@@ -249,259 +335,308 @@ func TestParseDTValueErr(t *testing.T) {
 	}
 }
 
-// TestParseEventErr tests the parseEvent function with various malformed ICS
-// inputs to ensure that it correctly identifies and reports parsing errors. Each
-// test case is designed to trigger a specific error condition in parseEvent,
-// mirroring the approach used by TestParseTimezoneErrors for the timezone parser.
+// TestParseEventErr checks that malformed event properties report the intended error.
 func TestParseEventErr(t *testing.T) {
-	// Define a set of test cases, each containing a name, an input string
-	// representing a malformed VEVENT in ICS format, and an optional timezone.
-	// The input always begins with BEGIN:VEVENT, which the caller consumes before
-	// invoking parseEvent; the test harness performs that one Scan() itself.
+	// Use a valid start for errors that should not depend on a missing start.
+	const start = "DTSTART:20250101T120000Z\n"
+	// Use a start one hour before Go's zero time to test an end at that instant.
+	const beforeZero = "DTSTART:00001231T230000Z\n"
+	// Use the same date start for all-day end and duration validation.
+	const dateStart = "DTSTART;VALUE=DATE:20250301\n"
+	// Exercise structural, property and cross-property errors independently.
 	tests := []struct {
-		name  string
-		input string
-		tzs   tsicsparser.Timezones
+		name  string                // The scenario under test.
+		body  string                // The event properties, without component delimiters.
+		want  string                // The diagnostic fragment that identifies the failure.
+		noEnd bool                  // Whether to omit END:VEVENT and test a truncated stream.
+		tzs   tsicsparser.Timezones // The timezone declarations available to the event.
 	}{
-		// --- splitKeyValue / splitKeyParams errors ---
 		{
-			name:  "line without colon",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nINVALIDLINE\nEND:VEVENT",
+			name: "line without colon",
+			body: start + "INVALIDLINE\n",
+			want: "missing ':' separator",
 		},
 		{
-			name:  "invalid parameter format",
-			input: "BEGIN:VEVENT\nDTSTART;INVALID:20250101T120000Z\nEND:VEVENT",
-		},
-
-		// --- DTSTART duplicate ---
-		{
-			name:  "DTSTART already set",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nDTSTART:20250102T120000Z\nEND:VEVENT",
-		},
-		// --- DTEND duplicate ---
-		{
-			name:  "DTEND already set; duplicate DTEND",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nDTEND:20250101T130000Z\nDTEND:20250101T140000Z\nEND:VEVENT",
-		},
-
-		// --- DTEND / DURATION mutual exclusivity ---
-		{
-			// DURATION (after DTSTART) sets End, then DTEND hits the
-			// mutual-exclusivity check on event.End.
-			name:  "DTEND and DURATION mutually exclusive (DURATION then DTEND)",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nDURATION:PT1H\nDTEND:20250101T130000Z\nEND:VEVENT",
+			name: "invalid parameter format",
+			body: "DTSTART;INVALID:20250101T120000Z\n",
+			want: "expected name=value",
 		},
 		{
-			// DTEND sets End, then DURATION hits the mutual-exclusivity check
-			// on event.End.
-			name:  "DTEND and DURATION mutually exclusive (DTEND then DURATION)",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nDTEND:20250101T130000Z\nDURATION:PT1H\nEND:VEVENT",
+			name: "duplicate DTSTART",
+			body: start + "DTSTART:20250102T120000Z\n",
+			want: "DTSTART already set",
 		},
 		{
-			// A pending DURATION (seen before DTSTART) counts as "DURATION set"
-			// for the DTEND mutual-exclusivity check.
-			name:  "DTEND and DURATION mutually exclusive (pending DURATION then DTEND)",
-			input: "BEGIN:VEVENT\nDURATION:PT1H\nDTEND:20250101T130000Z\nEND:VEVENT",
-		},
-		// --- DURATION duplicate ---
-		{
-			// Two DURATIONs before DTSTART: the first is pending (End still
-			// zero), so the second hits the hasDuration check, not the
-			// event.End check.
-			name:  "DURATION already set",
-			input: "BEGIN:VEVENT\nDURATION:PT1H\nDURATION:PT2H\nEND:VEVENT",
-		},
-		// --- parseDTValue errors ---
-		{
-			name:  "invalid DTSTART datetime",
-			input: "BEGIN:VEVENT\nDTSTART:bad\nEND:VEVENT",
+			name: "duplicate DTSTART after zero start",
+			body: "DTSTART:00010101T000000Z\n" + start,
+			want: "DTSTART already set",
 		},
 		{
-			name:  "invalid DTEND datetime",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nDTEND:bad\nEND:VEVENT",
+			name: "duplicate DTEND",
+			body: start + "DTEND:20250101T130000Z\nDTEND:20250101T140000Z\n",
+			want: "DTEND already set",
 		},
 		{
-			// No Zulu suffix and no TZID parameter: a floating time.
-			name:  "floating time without TZID",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000\nEND:VEVENT",
+			name: "duration reaching zero then DTEND",
+			body: beforeZero + "DURATION:PT1H\nDTEND:00010101T010000Z\n",
+			want: "DTEND and DURATION are mutually exclusive",
 		},
 		{
-			// TZID present but does not match the calendar's TZID.
-			name:  "TZID mismatch",
-			input: "BEGIN:VEVENT\nDTSTART;TZID=Europe/London:20250101T120000\nEND:VEVENT",
-		},
-		// --- parseDuration error ---
-		{
-			name:  "invalid DURATION",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nDURATION:bad\nEND:VEVENT",
-		},
-		// --- unexpected END inside VEVENT ---
-		{
-			name:  "unexpected END inside VEVENT",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nEND:VALARM\nEND:VEVENT",
-		},
-		// --- END:VEVENT validation errors ---
-		{
-			// No DTSTART, no DTEND, no DURATION.
-			name:  "missing required DTSTART",
-			input: "BEGIN:VEVENT\nSUMMARY:Test\nEND:VEVENT",
+			name: "zero DTEND then duration",
+			body: beforeZero + "DTEND:00010101T000000Z\nDURATION:PT2H\n",
+			want: "DTEND and DURATION are mutually exclusive",
 		},
 		{
-			// DTEND present but DTSTART absent.
-			name:  "DTEND present without DTSTART",
-			input: "BEGIN:VEVENT\nDTEND:20250101T120000Z\nEND:VEVENT",
+			name: "duration and DTEND before DTSTART",
+			body: "DURATION:PT1H\nDTEND:20250101T130000Z\n" + start,
+			want: "DTEND and DURATION are mutually exclusive",
 		},
 		{
-			// DURATION present but DTSTART absent (pending, never resolved).
-			name:  "DURATION present without DTSTART",
-			input: "BEGIN:VEVENT\nDURATION:PT1H\nEND:VEVENT",
+			name: "duplicate duration before DTSTART",
+			body: "DURATION:PT1H\nDURATION:PT2H\n" + start,
+			want: "DURATION already set",
 		},
-		// --- EOF before END:VEVENT ---
+		{
+			name: "duplicate duration after a computed zero end",
+			body: beforeZero + "DURATION:PT1H\nDURATION:PT2H\n",
+			want: "DURATION already set",
+		},
+		{
+			name: "invalid DTSTART datetime",
+			body: "DTSTART:bad\n",
+			want: "DATE-TIME",
+		},
+		{
+			name: "invalid DTEND datetime",
+			body: start + "DTEND:bad\n",
+			want: "DATE-TIME",
+		},
+		{
+			name: "floating time without TZID",
+			body: "DTSTART:20250101T120000\n",
+			want: "floating time not supported",
+		},
+		{
+			name: "TZID mismatch",
+			body: "DTSTART;TZID=Europe/London:20250101T120000\n",
+			want: "Europe/London",
+		},
+		{
+			name: "invalid DURATION",
+			body: start + "DURATION:bad\n",
+			want: "expected 'P' prefix",
+		},
+		{
+			name: "zero duration",
+			body: start + "DURATION:PT0M\n",
+			want: "DURATION must be positive",
+		},
+		{
+			name: "negative duration before DTSTART",
+			body: "DURATION:-PT1H\n" + start,
+			want: "DURATION must be positive",
+		},
+		{
+			name: "explicitly negative zero duration",
+			body: start + "DURATION:-PT0S\n",
+			want: "DURATION must be positive",
+		},
+		{
+			name: "zero all-day duration",
+			body: dateStart + "DURATION:P0D\n",
+			want: "DURATION must be positive",
+		},
+		{
+			name: "negative all-day duration",
+			body: dateStart + "DURATION:-P1W\n",
+			want: "DURATION must be positive",
+		},
+		{
+			name: "unexpected END inside VEVENT",
+			body: start + "END:VALARM\n",
+			want: "unexpected component end",
+		},
+		{
+			name: "missing required DTSTART",
+			body: "SUMMARY:Test\n",
+			want: "missing required DTSTART",
+		},
+		{
+			name: "zero DTEND present without DTSTART",
+			body: "DTEND:00010101T000000Z\n",
+			want: "DTEND present without DTSTART",
+		},
+		{
+			name: "DURATION present without DTSTART",
+			body: "DURATION:PT1H\n",
+			want: "DURATION present without DTSTART",
+		},
 		{
 			name:  "missing END:VEVENT",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z",
-		},
-		// --- validateRRule errors ---
-		{
-			// An RRULE part without "=" cannot be split into key/value,
-			// so validateRRule returns "invalid RRULE part: NOEQUALS"
-			// via its len(kv) != 2 branch, which parseEvent propagates
-			// from its case "RRULE" arm.
-			name:  "invalid RRULE part without equals",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nRRULE:FREQ=WEEKLY;NOEQUALS\nEND:VEVENT",
+			body:  start,
+			want:  "END:VEVENT",
+			noEnd: true,
 		},
 		{
-			// The RRULE's FREQ value is not one of the seven defined
-			// values (SECONDLY, MINUTELY, HOURLY, DAILY, WEEKLY, MONTHLY,
-			// YEARLY), so validateRRule returns "invalid RRULE FREQ
-			// value: FORTNIGHTLY" via its default arm, which parseEvent
-			// propagates from its case "RRULE" arm.
-			name:  "invalid RRULE FREQ value",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nRRULE:FREQ=FORTNIGHTLY\nEND:VEVENT",
+			name: "invalid RRULE part without equals",
+			body: start + "RRULE:FREQ=WEEKLY;NOEQUALS\n",
+			want: "expected name=value",
 		},
 		{
-			// RFC 5545 §3.1 rule names are case-sensitive; lowercase
-			// "weekly" is not a valid FREQ value.
-			name:  "invalid RRULE FREQ value lowercase",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nRRULE:FREQ=weekly\nEND:VEVENT",
+			name: "invalid frequency on parameterized RRULE",
+			body: start + "RRULE;X-SOURCE=feed:FREQ=FORTNIGHTLY\n",
+			want: "unrecognized frequency",
 		},
 		{
-			// The RRULE's UNTIL value is not a valid ICS datetime, so
-			// validateRRule returns "invalid RRULE UNTIL value: notadate"
-			// via its parseICSDateTime error branch, which parseEvent
-			// propagates from its case "RRULE" arm.
-			name:  "invalid RRULE UNTIL value",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nRRULE:FREQ=WEEKLY;UNTIL=notadate\nEND:VEVENT",
+			name: "invalid lowercase RRULE frequency",
+			body: start + "RRULE:FREQ=weekly\n",
+			want: "unrecognized frequency",
 		},
 		{
-			// The RRULE has no FREQ part at all. Every part parses cleanly
-			// (COUNT=10 is valid), so the loop completes without error and
-			// the post-loop check fires: "RRULE missing required FREQ".
-			name:  "RRULE missing required FREQ",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nRRULE:COUNT=10\nEND:VEVENT",
+			name: "invalid RRULE UNTIL value",
+			body: start + "RRULE:FREQ=WEEKLY;UNTIL=notadate\n",
+			want: "expected DATE or DATE-TIME",
 		},
 		{
-			// Both UNTIL and COUNT are present. Each part is individually
-			// valid (FREQ=WEEKLY is a defined value, the UNTIL datetime
-			// parses), so the loop completes and the post-loop mutual-
-			// exclusivity check fires: "RRULE must not contain both UNTIL
-			// and COUNT" (RFC 5545 §3.3.10).
+			name: "RRULE missing required FREQ",
+			body: start + "RRULE:COUNT=10\n",
+			want: "missing required FREQ",
+		},
+		{
 			name: "RRULE with both UNTIL and COUNT",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\n" +
-				"RRULE:FREQ=WEEKLY;UNTIL=20250401T000000Z;COUNT=10\nEND:VEVENT",
+			body: start + "RRULE:FREQ=WEEKLY;UNTIL=20250401T000000Z;COUNT=10\n",
+			want: "must not contain both UNTIL and COUNT",
 		},
 		{
-			// An RRULE property with an empty value: splitKeyValue yields
-			// Value "", which validateRRule rejects via its empty-string
-			// guard before the loop is ever entered.
-			name:  "empty RRULE",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\nRRULE:\nEND:VEVENT",
-		},
-		// --- VALUE=DATE validation errors ---
-		{
-			// RFC 5545 §3.2.20: TZID MUST NOT be applied to DATE properties.
-			// Currently the TZID parameter is silently ignored in the
-			// VALUE=DATE branch; this case pins the stricter behavior.
-			name:  "TZID combined with VALUE=DATE",
-			input: "BEGIN:VEVENT\nDTSTART;TZID=US-Eastern;VALUE=DATE:20250301\nEND:VEVENT",
+			name: "empty RRULE",
+			body: start + "RRULE:\n",
+			want: "empty RRULE",
 		},
 		{
-			// RFC 5545 §3.6.1: DTSTART and DTEND value types must match.
-			// DATE start paired with a DATE-TIME end must be rejected.
-			name:  "DTSTART DATE with DTEND DATE-TIME",
-			input: "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20250301\nDTEND:20250302T120000Z\nEND:VEVENT",
+			name: "duplicate RRULE with parameters",
+			body: start + "RRULE:FREQ=WEEKLY\nRRULE;X-SOURCE=feed:FREQ=DAILY\n",
+			want: "RRULE already set",
 		},
 		{
-			// The reverse mismatch: DATE-TIME start with a DATE end.
-			// Note: this case errors even without the type-match check
-			// (parseDTValue rejects "20250302" as a datetime), but after
-			// DTEND gains VALUE=DATE support the error must come from the
-			// type-match check instead — this case guards that transition.
-			name:  "DTSTART DATE-TIME with DTEND DATE",
-			input: "BEGIN:VEVENT\nDTSTART:20250301T120000Z\nDTEND;VALUE=DATE:20250302\nEND:VEVENT",
+			name: "TZID combined with VALUE=DATE on DTSTART",
+			body: "DTSTART;TZID=US-Eastern;VALUE=DATE:20250301\n",
+			want: "TZID must not be combined with VALUE=DATE",
 		},
 		{
-			// RFC 5545 §3.8.2.5: with a DATE DTSTART, DURATION must be
-			// dur-day or dur-week. PT1H has a time component → rejected.
-			name:  "DURATION with time component after DATE DTSTART",
-			input: "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20250301\nDURATION:PT1H\nEND:VEVENT",
+			name: "DTSTART DATE with DTEND DATE-TIME",
+			body: "DTSTART;VALUE=DATE:20250301\nDTEND:20250302T120000Z\n",
+			want: "DTSTART and DTEND value types must match",
 		},
 		{
-			// Same constraint via the pending-DURATION path: DURATION is
-			// seen before DTSTART, and the check fires when DTSTART turns
-			// out to be a DATE (in the DTSTART case's hasDuration branch).
-			name:  "pending DURATION with time component before DATE DTSTART",
-			input: "BEGIN:VEVENT\nDURATION:PT1H\nDTSTART;VALUE=DATE:20250301\nEND:VEVENT",
+			name: "DTSTART DATE-TIME with DTEND DATE",
+			body: start + "DTEND;VALUE=DATE:20250102\n",
+			want: "DTSTART and DTEND value types must match",
 		},
 		{
-			// Two RRULE properties in one VEVENT. The first is valid and
-			// stored verbatim; the second hits the duplicate check in
-			// parseEvent's case "RRULE" arm ("RRULE already set") before
-			// validateRRule is ever consulted for it.
-			name: "RRULE already set",
-			input: "BEGIN:VEVENT\nDTSTART:20250101T120000Z\n" +
-				"RRULE:FREQ=WEEKLY\nRRULE:FREQ=DAILY\nEND:VEVENT",
+			name: "DTEND equal to DTSTART",
+			body: start + "DTEND:20250101T120000Z\n",
+			want: "DTEND must be later than DTSTART",
 		},
 		{
-			// A VALUE=DATE DTSTART whose value is not a valid ICS date.
-			// The TZID check passes (no TZID present), so control reaches
-			// the parseICSDate call, which rejects "20250332" (invalid
-			// day-of-month) via its time.Parse error branch; parseEvent
-			// propagates that error from its DTSTART case.
-			name:  "invalid VALUE=DATE DTSTART",
-			input: "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20250332\nEND:VEVENT",
+			name: "DTEND earlier than DTSTART",
+			body: start + "DTEND:20250101T115959Z\n",
+			want: "DTEND must be later than DTSTART",
 		},
 		{
-			// The mirror of the DTSTART case: a VALUE=DATE DTEND whose
-			// value fails calendar validation. The duplicate and mutual-
-			// exclusivity checks pass (first DTEND, no DURATION), so the
-			// error comes from parseICSDate via the DTEND case's
-			// VALUE=DATE branch.
-			name:  "invalid VALUE=DATE DTEND",
-			input: "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20250301\nDTEND;VALUE=DATE:20250332\nEND:VEVENT",
+			name: "distinct local and UTC times resolve to equal endpoints",
+			body: start + "DTEND;TZID=Fixed:20250101T130000\n",
+			want: "DTEND must be later than DTSTART",
+			tzs: tsicsparser.Timezones{{
+				TZID: "Fixed",
+				Rules: []tsicsparser.TimezoneRule{{
+					Type:         tsicsparser.Standard,
+					TZOffsetFrom: 3600,
+					TZOffsetTo:   3600,
+					DTStart:      time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC),
+				}},
+			}},
 		},
 		{
-			// RFC 5545 §3.2.20: TZID MUST NOT be applied to DATE properties.
-			// The DTEND case's VALUE=DATE branch rejects the combination
-			// before parseICSDate is ever consulted. The DTSTART is a
-			// well-formed VALUE=DATE so no earlier error preempts this one.
-			name:  "TZID combined with VALUE=DATE on DTEND",
-			input: "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20250301\nDTEND;TZID=US-Eastern;VALUE=DATE:20250302\nEND:VEVENT",
+			name: "all-day DTEND equal to DTSTART",
+			body: dateStart + "DTEND;VALUE=DATE:20250301\n",
+			want: "DTEND must be later than DTSTART",
+		},
+		{
+			name: "all-day DTEND earlier than DTSTART and listed first",
+			body: "DTEND;VALUE=DATE:20250228\n" + dateStart,
+			want: "DTEND must be later than DTSTART",
+		},
+		{
+			name: "DURATION with time component after DATE DTSTART",
+			body: "DTSTART;VALUE=DATE:20250301\nDURATION:PT1H\n",
+			want: "DURATION with DATE DTSTART must be dur-day or dur-week",
+		},
+		{
+			name: "DURATION with time component before DATE DTSTART",
+			body: "DURATION:PT1H\nDTSTART;VALUE=DATE:20250301\n",
+			want: "DURATION with DATE DTSTART must be dur-day or dur-week",
+		},
+		{
+			name: "whole-day time duration after DATE DTSTART",
+			body: "DTSTART;VALUE=DATE:20250301\nDURATION:PT24H\n",
+			want: "DURATION with DATE DTSTART must be dur-day or dur-week",
+		},
+		{
+			name: "whole-day time duration before DATE DTSTART",
+			body: "DURATION:PT24H\nDTSTART;VALUE=DATE:20250301\n",
+			want: "DURATION with DATE DTSTART must be dur-day or dur-week",
+		},
+		{
+			name: "day duration with zero time component",
+			body: "DTSTART;VALUE=DATE:20250301\nDURATION:P1DT0H\n",
+			want: "DURATION with DATE DTSTART must be dur-day or dur-week",
+		},
+		{
+			name: "invalid VALUE=DATE DTSTART",
+			body: "DTSTART;VALUE=DATE:20250332\n",
+			want: "day out of range",
+		},
+		{
+			name: "invalid VALUE=DATE DTEND",
+			body: "DTSTART;VALUE=DATE:20250301\nDTEND;VALUE=DATE:20250332\n",
+			want: "day out of range",
+		},
+		{
+			name: "TZID combined with VALUE=DATE on DTEND",
+			body: "DTSTART;VALUE=DATE:20250301\nDTEND;TZID=US-Eastern;VALUE=DATE:20250302\n",
+			want: "TZID must not be combined with VALUE=DATE",
 		},
 	}
 
 	// Iterate over each test case and run it as a subtest.
 	for _, tt := range tests {
+		// Isolate the diagnostics for each malformed event.
 		t.Run(tt.name, func(t *testing.T) {
-			// Create a new ICSScanner with the test input string.
-			s := tsicsparser.NewICSScanner(strings.NewReader(tt.input), "test")
-			// Consume the BEGIN:VEVENT line, mirroring how the calendar
-			// parser hands the scanner to parseEvent after spotting BEGIN.
-			s.Scan()
-			// Call ParseEvent and verify that an error is returned.
+			// Start the fixture with the required opening delimiter.
+			input := "BEGIN:VEVENT\n" + tt.body
+			// Close the event unless testing unexpected EOF.
+			if !tt.noEnd {
+				// Append the standard event delimiter.
+				input += "END:VEVENT\n"
+			}
+			// Read the fixture as an event stream.
+			s := tsicsparser.NewICSScanner(strings.NewReader(input), tt.name)
+			// Consume BEGIN:VEVENT before handing off to ParseEvent.
+			if !s.Scan() || s.Text() != "BEGIN:VEVENT" {
+				// Do not mistake a broken fixture for a parser error.
+				t.Fatalf("expected BEGIN:VEVENT; got %q (scanner error: %v)", s.Text(), s.Err())
+			}
+			// Parse the malformed event.
 			_, err := tsicsparser.ParseEvent(s, tt.tzs)
+			// Require an error before checking its cause.
 			if err == nil {
-				t.Fatal(tserr.NilFailed(tt.name))
+				// Report the unexpected success.
+				t.Fatal(tserr.NilFailed("ParseEvent"))
+			}
+			// Check the diagnostic so unrelated failures cannot pass the test.
+			if !strings.Contains(err.Error(), tt.want) {
+				// Report the mismatch.
+				t.Errorf("ParseEvent error = %q; want it to contain %q", err, tt.want)
 			}
 		})
 	}
@@ -617,15 +752,14 @@ func TestParseEventAllDayDTEND(t *testing.T) {
 	}
 }
 
-// TestParseEventAllDayDuration tests day-aligned DURATIONs with a DATE
-// DTSTART: P1D and P2W are valid per RFC 5545 §3.8.2.5, in both the
-// DURATION-after-DTSTART and pending-DURATION-before-DTSTART orders.
+// TestParseEventAllDayDuration verifies that day and week durations with a
+// DATE DTSTART produce the expected exclusive end in either property order.
 func TestParseEventAllDayDuration(t *testing.T) {
-	// Define a set of test cases
+	// Define valid durations in both property orders.
 	tests := []struct {
-		name  string
-		input string
-		want  time.Time
+		name  string    // The scenario to test.
+		input string    // The input VEVENT.
+		want  time.Time // The expected exclusive end.
 	}{
 		{
 			name:  "P1D after DTSTART",
@@ -638,9 +772,14 @@ func TestParseEventAllDayDuration(t *testing.T) {
 			want:  time.Date(2025, time.March, 15, 0, 0, 0, 0, time.UTC),
 		},
 		{
-			name:  "P1D before DTSTART (pending)",
+			name:  "P1D before DTSTART",
 			input: "BEGIN:VEVENT\nDURATION:P1D\nDTSTART;VALUE=DATE:20250301\nEND:VEVENT",
 			want:  time.Date(2025, time.March, 2, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:  "signed week duration before DTSTART",
+			input: "BEGIN:VEVENT\nDURATION:+P2W\nDTSTART;VALUE=DATE:20250301\nEND:VEVENT",
+			want:  time.Date(2025, time.March, 15, 0, 0, 0, 0, time.UTC),
 		},
 	}
 	// Iterate over each test case and run it as a subtest.
@@ -652,7 +791,7 @@ func TestParseEventAllDayDuration(t *testing.T) {
 			// Consume the BEGIN:VEVENT line, mirroring how the calendar
 			// parser hands the scanner to parseEvent after spotting BEGIN.
 			s.Scan()
-			// Call ParseEvent and verify that an error is returned.
+			// Parse the event and require success.
 			ev, err := tsicsparser.ParseEvent(s, nil)
 			// Report an error if there was an issue parsing the event.
 			if err != nil {
