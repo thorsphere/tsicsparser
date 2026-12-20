@@ -1,5 +1,3 @@
-github.com/thorsphere/lpstats v1.6.3 h1:zN6AfZrYOYjbUtTbo1VIYAywMDqBAwPT6uaY72x5uQ0=
-github.com/thorsphere/lpstats v1.6.3/go.mod h1:2FQo16svXojTWo1g52kY0NLMMvbiCYOQ3dD0EyRCMKE=
 github.com/thorsphere/tserr v1.22.0 h1:cUbKfzNueHUDPMttS5DqmZDXcCFwfJWJUljUUjlMnuc=
 github.com/thorsphere/tserr v1.22.0/go.mod h1:/46EUg2FRJuib9V20lh+Nc0pKEqSLy3XhNrLMszW/NI=
 github.com/thorsphere/tsfio v1.9.1 h1:4QI3CMh9o0/v4xrHdIoNa4tUfBaMGiV/IBujf5vaCn0=
