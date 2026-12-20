@@ -1,15 +1,19 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tsicsparser
 
-// Import necessary packages for testing the tsicsparser package.
+// Import packages for component parsing, error reporting, and table rendering.
 import (
-	"fmt"     // Import the fmt package to work with string formatting functions.
-	"strings" // Import the strings package to work with string manipulation functions.
+	"fmt"     // Import the fmt package to format diagnostics.
+	"strconv" // Import the strconv package to render booleans and quote unprintable values.
+	"strings" // Import the strings package to split content and assemble output.
 
-	"github.com/thorsphere/tserr"   // Import the tserr package to handle error reporting and formatting in the tests.
-	"github.com/thorsphere/tstable" // Import the tstable package to work with tables in the tests.
+	"github.com/thorsphere/tserr"   // Import the tserr package for parser diagnostics.
+	"github.com/thorsphere/tstable" // Import the tstable package for table rendering.
 )
 
 // Calendar represents a calendar with events.
@@ -23,7 +27,7 @@ type Calendar struct {
 	Events    []Event   // Events is a slice of Event structs representing the events in the calendar.
 }
 
-// Prodid represents the product identifier for the calendar.
+// ProdId represents the structured product identifier for the calendar.
 type ProdId struct {
 	Registered   bool   // Registered indicates whether the product identifier is registered.
 	Organisation string // Organization is the name of the organization associated with the product identifier.
@@ -37,19 +41,17 @@ type keyValue struct {
 	Value string // The value of the key-value pair.
 }
 
-// parseCalendar parses a VCALENDAR component from the scanner.
-//
-// Parsing is two-pass to remove an ordering dependency that RFC 5545 does
-// not impose: a VEVENT may reference a TZID whose VTIMEZONE appears later
-// in the stream. Because the ICSScanner is forward-only, VEVENT blocks
-// are buffered as raw lines during the first pass (alongside immediate
-// parsing of VTIMEZONE blocks) and only handed to parseEvent in the
-// second pass, once every VTIMEZONE has been collected into cal.Timezone.
+// parseCalendar returns the first complete VCALENDAR from scanner or an error.
+// Events may reference timezone definitions declared later in that calendar.
 func parseCalendar(scanner *ICSScanner) (*Calendar, error) {
 	// Create a new Calendar struct to hold the parsed calendar information.
 	var cal Calendar
+	// Track exact decoded timezone identifiers to reject conflicting declarations.
+	tzids := make(map[string]struct{})
 	// Initialize a flag to indicate whether we have started parsing the calendar.
 	calStarted := false
+	// NAME takes precedence over a legacy SUMMARY even when explicitly empty.
+	nameSet := false
 	// rawEvents holds the raw line slices of each VEVENT block seen
 	// during pass 1 (the lines between BEGIN:VEVENT and END:VEVENT,
 	// exclusive). They are parsed in pass 2 via parseBufferedEvents.
@@ -62,31 +64,50 @@ func parseCalendar(scanner *ICSScanner) (*Calendar, error) {
 		if len(line) == 0 {
 			continue
 		}
-		// Split the line into key-value pairs based on the first colon.
+		// Split the line at the property value separator.
 		parts, err := splitKeyValue(line)
 		// If there is an error while splitting the line, return the error.
 		if err != nil {
 			return nil, err
 		}
+		// Separate the base name from any property parameters.
+		key, _, hasParams := strings.Cut(parts.Key, ";")
 		// If we have not yet started parsing the calendar and
 		// the current line indicates the beginning of a calendar,
 		// set the calStarted flag to true and continue to the next line.
 		if !calStarted {
 			// Check if the current line indicates the beginning of a calendar.
-			if parts.Key == "BEGIN" && parts.Value == "VCALENDAR" {
+			if key == "BEGIN" && parts.Value == "VCALENDAR" {
+				// The opening marker must be bare even when scanning a preamble.
+				if hasParams {
+					// Report the malformed calendar opener.
+					return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VCALENDAR", Value: line, Detail: "component marker cannot have parameters"})
+				}
 				// Set the calStarted flag to true to indicate that we have started parsing the calendar.
 				calStarted = true
 			}
 			// Continue to the next line in the input stream.
 			continue
 		}
-		// If we have started parsing the calendar, we need to handle the different keys
-		// in the calendar header.
-		switch parts.Key {
+		// Component delimiters require a name and cannot carry parameters.
+		if key == "BEGIN" || key == "END" {
+			// Reject malformed delimiters before dispatching them.
+			if hasParams || parts.Value == "" {
+				// Report the invalid calendar component boundary.
+				return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VCALENDAR", Value: line, Detail: "component marker requires a name and no parameters"})
+			}
+		} else if hasParams {
+			// Check parameter syntax without interpreting the values.
+			if _, _, err := splitKeyParams(parts.Key); err != nil {
+				// Return the malformed property parameter diagnostic.
+				return nil, err
+			}
+		}
+		// Dispatch supported properties and components by name.
+		switch key {
 		case "PRODID": // If the key is "PRODID", we need to parse the product identifier information.
-			// Call the parseProdID function to parse the PRODID field and set the corresponding
-			// fields in the Calendar struct.
-			prodID, err := parseProdID(parts.Value)
+			// Decode the TEXT value before parsing the product identifier.
+			prodID, err := parseProdID(unescapeText(parts.Value))
 			// If there is an error while parsing the PRODID field, return the error.
 			if err != nil {
 				return nil, err
@@ -102,29 +123,27 @@ func parseCalendar(scanner *ICSScanner) (*Calendar, error) {
 		case "NAME": // RFC 7986 calendar display name; the standard
 			// calendar-level descriptive property. Takes precedence over
 			// the non-conformant SUMMARY alias handled below.
-			cal.Name = parts.Value
+			cal.Name = unescapeText(parts.Value)
+			// Record the presence of NAME independently of its value.
+			nameSet = true
 		case "SUMMARY": // Non-conformant at VCALENDAR level: SUMMARY is a
 			// component property (VEVENT/VTODO/etc.) per RFC 5545, not a
 			// calendar property. Some real-world calendars place it at the VCALENDAR level
 			// anyway. Tolerate it by populating Name, but only if the
 			// standard NAME property has not already been set, so a
 			// conformant NAME always wins over the legacy SUMMARY.
-			if cal.Name == "" {
-				cal.Name = parts.Value
+			if !nameSet && cal.Name == "" {
+				// Decode the legacy calendar display name as TEXT.
+				cal.Name = unescapeText(parts.Value)
 			}
 		case "BEGIN": // If the key is "BEGIN", we need to handle the beginning of a new component.
 			switch parts.Value {
-			case "VCALENDAR": // A second BEGIN:VCALENDAR while one is
-				// already open. RFC 5545 §3.6 does not permit nested or
-				// repeated VCALENDAR components; the outer calendar must
-				// be closed with END:VCALENDAR before another may begin.
-				// Reject rather than silently treating the rest of the
-				// stream as belonging to the first calendar.
-				return nil, tserr.InvalidFormat(
-					"Unexpected BEGIN:VCALENDAR; nested or repeated VCALENDAR is not permitted")
+			case "VCALENDAR":
+				// Reject a second calendar opened before the first closes.
+				return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VCALENDAR", Value: line, Detail: "nested VCALENDAR is not permitted"})
 			case "VEVENT": // If the value is "VEVENT", we are starting a new event component.
 				// Pass 1: do not parse yet — buffer the raw lines so the
-				// event can be resolved against cal.Timezone in pass 2
+				// event can be resolved against cal.Timezones in pass 2
 				// regardless of where its VTIMEZONE appears in the stream.
 				raw, err := collectRawBlock(scanner, "VEVENT")
 				// If there is an error while parsing the event, return the error.
@@ -140,6 +159,13 @@ func parseCalendar(scanner *ICSScanner) (*Calendar, error) {
 				if err != nil {
 					return nil, err
 				}
+				// Require a unique TZID for every VTIMEZONE in the calendar.
+				if _, duplicate := tzids[timezone.TZID]; duplicate {
+					// Report the duplicate before buffered events resolve their references.
+					return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "TZID", Value: timezone.TZID, Detail: "duplicate timezone identifier in VCALENDAR"})
+				}
+				// Reserve the decoded identifier for this declaration.
+				tzids[timezone.TZID] = struct{}{}
 				// Append the parsed timezone to the Timezones slice in the Calendar struct.
 				cal.Timezones = append(cal.Timezones, timezone)
 			default:
@@ -161,9 +187,9 @@ func parseCalendar(scanner *ICSScanner) (*Calendar, error) {
 		case "END": // If the key is "END", we need to handle the end of a component.
 			switch parts.Value {
 			case "VEVENT": // If the value is "VEVENT", we have reached the end of an event component.
-				return nil, tserr.InvalidFormat("Unexpected END:VEVENT without matching BEGIN:VEVENT")
+				return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VCALENDAR", Value: "END:VEVENT", Detail: "missing matching BEGIN:VEVENT"})
 			case "VTIMEZONE": // If the value is "VTIMEZONE", we have reached the end of a timezone component.
-				return nil, tserr.InvalidFormat("Unexpected END:VTIMEZONE without matching BEGIN:VTIMEZONE")
+				return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VCALENDAR", Value: "END:VTIMEZONE", Detail: "missing matching BEGIN:VTIMEZONE"})
 			case "VCALENDAR": // If the value is "VCALENDAR", we have reached the end of the calendar component.
 				// Pass 2: all VTIMEZONE blocks have been collected. Parse the buffered VEVENT blocks now.
 				if err := parseBufferedEvents(&cal, rawEvents); err != nil {
@@ -179,18 +205,11 @@ func parseCalendar(scanner *ICSScanner) (*Calendar, error) {
 				return &cal, nil
 			default:
 				// If we encounter an unexpected END key, return an error indicating invalid format.
-				return nil, tserr.InvalidFormat("Unexpected END:" + parts.Value)
+				return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VCALENDAR", Value: "END:" + parts.Value, Detail: "unexpected component end"})
 			}
 		default:
-			// Skip proprietary X- prefixed properties
-			// (e.g. X-WR-CALNAME, X-WR-TIMEZONE) rather than silently
-			// dropping them. RFC 5545 §3.1 reserves the "X-" prefix for
-			// non-standard, experimental properties; this package does
-			// not parse proprietary extensions, so skip them silently.
-			if strings.HasPrefix(parts.Key, "X-") {
-				continue // Ignore X- keys.
-			}
-			continue // Ignore other keys.
+			// Skip unsupported calendar properties, including X- extensions.
+			continue
 		}
 	}
 	// The scanner loop has exited. If it exited because of an I/O error
@@ -222,33 +241,17 @@ func parseCalendar(scanner *ICSScanner) (*Calendar, error) {
 	}
 	// If we reach here, it means we have reached the end of the input stream
 	// without finding the "END:VCALENDAR" keyword.
-	return nil, tserr.InvalidFormat("Unexpected end of input while parsing calendar")
+	return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VCALENDAR", Detail: "unexpected end of input while parsing calendar"})
 }
 
-// collectRawBlock reads lines from scanner until the matching END:<block>
-// line, returning the raw lines in between (the caller has already
-// consumed BEGIN:<block>). It mirrors the line-handling skeleton of
-// parseEvent — skipping empty lines, propagating splitKeyValue errors,
-// and rejecting any END:<other> as "unexpected END inside <block>" — so
-// that structural errors are detected during pass 1 at the same point
-// parseEvent would have detected them, while leaving DTSTART/DTEND/
-// DURATION resolution to pass 2. Returns tserr.NotFound("END:<block>")
-// if the stream ends before the close, matching parseEvent.
-//
-// Nested sub-components (e.g. VALARM inside VEVENT) are handled by
-// tracking a depth counter: a BEGIN:<sub> line increments depth, and
-// only an END:<block> at depth 0 closes the outer block. This ensures
-// the matching END of a nested component is consumed as part of the
-// raw lines rather than being rejected as "unexpected END", so that
-// pass 2 (parseEvent) sees the full nested structure and can skip it
-// via its own case "BEGIN" arm.
+// collectRawBlock returns the nonempty unfolded lines after the consumed
+// BEGIN for block and before its matching END. Nested markers are retained
+// in the returned lines. A malformed or unclosed component returns an error.
 func collectRawBlock(scanner *ICSScanner, block string) ([]string, error) {
 	// Initialize a slice to hold the raw lines of the block.
 	var lines []string
-	// depth tracks the nesting level of sub-components. depth 0 means
-	// we are directly inside <block>; depth > 0 means we are inside a
-	// nested BEGIN:<sub> that has not yet been closed.
-	depth := 0
+	// Track the component names in opening order for matching END markers.
+	open := []string{block}
 	// Scan through the input stream to read the lines of the block until we find the matching END:<block> line.
 	for scanner.Scan() {
 		// Read the current line from the scanner.
@@ -257,38 +260,46 @@ func collectRawBlock(scanner *ICSScanner, block string) ([]string, error) {
 		if len(line) == 0 {
 			continue
 		}
-		// Split the line into key-value pairs based on the first colon.
+		// Split the line at the property value separator.
 		parts, err := splitKeyValue(line)
 		// If there is an error while splitting the line, return the error.
 		if err != nil {
 			return nil, err
 		}
-		// If we encounter an END line, check whether it closes the outer
-		// block or a nested sub-component.
-		if parts.Key == "END" {
-			if depth > 0 {
-				// We are inside a nested sub-component; this END closes
-				// one level of nesting. Decrement and append the line so
-				// the raw block preserves the full nested structure for
-				// pass 2.
-				depth--
-				lines = append(lines, line)
-				continue
+		// Recognize component markers without interpreting ordinary properties.
+		key, _, hasParams := strings.Cut(parts.Key, ";")
+		// Check marker syntax and match each END to the innermost opening component.
+		if key == "BEGIN" || key == "END" {
+			// Identify the component that is currently open.
+			current := open[len(open)-1]
+			// BEGIN and END must have a component name and cannot have parameters.
+			if hasParams || parts.Value == "" {
+				// Report the malformed marker in the context of its enclosing component.
+				return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: current, Value: line, Detail: "component marker requires a name and no parameters"})
 			}
-			// depth == 0: this END is at the outer block level.
-			if parts.Value == block {
-				// The matching close — return the collected lines.
-				return lines, nil
+			// An opener adds a nested component; a closer must match the current one.
+			if key == "BEGIN" {
+				// A calendar cannot be nested even inside an unsupported component.
+				if parts.Value == "VCALENDAR" {
+					// Reject the nested calendar.
+					return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: current, Value: line, Detail: "nested VCALENDAR is not permitted"})
+				}
+				// Track the nested component name for its eventual END.
+				open = append(open, parts.Value)
+			} else {
+				// Reject an END for any other component, even at a nested level.
+				if parts.Value != current {
+					// Report the marker required by the innermost open component.
+					return nil, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: current, Value: line, Detail: "expected END:" + current})
+				}
+				// Remove the matching component from the stack.
+				open = open[:len(open)-1]
+				// The matching outer END is consumed but not retained.
+				if len(open) == 0 {
+					// Return the contents of block without its own closing marker.
+					return lines, nil
+				}
 			}
-			// An END:<other> at depth 0 with no matching BEGIN is a
-			// structural error, same as before.
-			return nil, tserr.InvalidFormat(fmt.Sprintf("unexpected END:%s inside %s", parts.Value, block))
-		}
-		// If we encounter a BEGIN line for a sub-component, increment
-		// the nesting depth so its matching END is consumed rather than
-		// rejected. The BEGIN line itself is appended to the raw lines.
-		if parts.Key == "BEGIN" {
-			depth++
 		}
 		// Append the current line to the lines slice to collect the raw lines of the block.
 		lines = append(lines, line)
@@ -298,19 +309,12 @@ func collectRawBlock(scanner *ICSScanner, block string) ([]string, error) {
 		// If there is an error while scanning the input stream, return the error.
 		return nil, err
 	}
-	// If we reach here, it means we have reached the end of the input stream
-	// without finding the matching "END:<block>" keyword.
-	return nil, tserr.NotFound("END:" + block)
+	// Report the innermost component that still needs its closing marker.
+	return nil, tserr.NotFound("END:" + open[len(open)-1])
 }
 
-// parseBufferedEvents is pass 2 of parseCalendar: it re-scans each raw
-// VEVENT block collected during pass 1 and hands it to parseEvent with
-// the fully-resolved calendar timezone. The raw lines are reconstructed
-// with a trailing END:VEVENT so parseEvent sees the same component close
-// it would have seen inline. The ICSScanner is forward-only, so each
-// block gets its own scanner over the reconstructed string; line folding
-// is a no-op on the second scanner because pass 1 already unfolded the
-// lines.
+// parseBufferedEvents appends rawEvents to cal in input order, resolving times
+// using cal.Timezones. It stops and returns the first event parsing error.
 func parseBufferedEvents(cal *Calendar, rawEvents [][]string) error {
 	// Iterate over each raw event block collected during pass 1.
 	for _, raw := range rawEvents {
@@ -331,16 +335,18 @@ func parseBufferedEvents(cal *Calendar, rawEvents [][]string) error {
 	return nil
 }
 
+// parseProdID returns the structured identifier represented by value, or an
+// error if the identifier does not have the expected //-delimited form.
 func parseProdID(value string) (ProdId, error) {
 	// Split the value of the PRODID field into its components using "//" as the delimiter.
 	parts := strings.SplitN(value, "//", 4)
 	// If the number of components is less than 4, return an error indicating invalid format.
 	if len(parts) < 4 {
-		return ProdId{}, tserr.InvalidFormat(value)
+		return ProdId{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "PRODID", Value: value, Detail: "expected at least four components"})
 	}
 	// Check if the first component is either "+" or "-", indicating whether the product identifier is registered.
 	if parts[0] != "+" && parts[0] != "-" {
-		return ProdId{}, tserr.InvalidFormat(fmt.Sprintf("Unexpected first ProdID component %s", parts[0]))
+		return ProdId{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "PRODID", Value: value, Detail: fmt.Sprintf("unexpected first component %q", parts[0])})
 	}
 	// Create a new ProdId struct and populate its fields based on the parsed components. The first
 	// component indicates whether the product identifier is registered (if it starts with "+"),
@@ -354,42 +360,30 @@ func parseProdID(value string) (ProdId, error) {
 	}, nil
 }
 
-// String returns a formatted table representation of the product identifier.
+// String returns a table representation of the product identifier.
+// Non-printable values are shown as quoted Go string literals.
 func (prodID ProdId) String() string {
-	// Create a new table with the specified column headers for the product identifier.
-	tbl, err := tstable.New([]string{"ProdID", "Value"})
-	// If there is an error while creating the table, return an error message indicating the issue.
-	if err != nil {
-		return fmt.Sprintf("<error creating table: %v>", err)
-	}
-	// Add rows to the table for each field of the product identifier.
-	tbl.AddRow([]string{"Registered", fmt.Sprintf("%t", prodID.Registered)})
-	tbl.AddRow([]string{"Organisation", prodID.Organisation})
-	tbl.AddRow([]string{"Product", prodID.Product})
-	tbl.AddRow([]string{"Language", prodID.Language})
-	// Return the string representation of the table.
-	return tbl.String()
+	// Render all fields of the structured product identifier.
+	return renderCalendarTable([2]string{"ProdID", "Value"}, [][2]string{
+		{"Registered", strconv.FormatBool(prodID.Registered)},
+		{"Organisation", prodID.Organisation},
+		{"Product", prodID.Product},
+		{"Language", prodID.Language},
+	})
 }
 
-// String returns a formatted table representation of the calendar,
-// including its product identifier, timezone, and events.
-// It provides a human-readable representation of the calendar's structure and content.
+// String returns a table representation of the calendar metadata, product
+// identifier, timezones, and events. Non-printable metadata values are quoted.
 func (cal Calendar) String() string {
 	// Create a new strings.Builder to efficiently build the string representation of the calendar.
 	var sb strings.Builder
-	// Create a new table with the specified column headers for the calendar.
-	tbl, err := tstable.New([]string{"Calendar", "VCALENDAR"})
-	// If there is an error while creating the table, return an error message indicating the issue.
-	if err != nil {
-		return fmt.Sprintf("<error creating table: %v>", err)
-	}
-	// Add rows to the table for each field of the calendar.
-	tbl.AddRow([]string{"Version", cal.Version})
-	tbl.AddRow([]string{"Calscale", cal.Calscale})
-	tbl.AddRow([]string{"Method", cal.Method})
-	tbl.AddRow([]string{"Name", cal.Name})
-	// Append the string representation of the calendar table to the string builder.
-	sb.WriteString(tbl.String())
+	// Append the calendar metadata table; strings.Builder.WriteString always succeeds.
+	sb.WriteString(renderCalendarTable([2]string{"Calendar", "VCALENDAR"}, [][2]string{
+		{"Version", cal.Version},
+		{"Calscale", cal.Calscale},
+		{"Method", cal.Method},
+		{"Name", cal.Name},
+	}))
 	// Append the string representation of the product identifier to the string builder.
 	sb.WriteString(cal.ProdId.String())
 	// Append the string representation of the timezone to the string builder.
@@ -402,27 +396,45 @@ func (cal Calendar) String() string {
 	return sb.String()
 }
 
-// validateRequiredFields checks that the mandatory VCALENDAR properties
-// per RFC 5545 §3.6 are present. PRODID and VERSION are conformance
-// requirements: a calendar missing either is not a conformant iCalendar
-// object. The check is performed at the end of parsing (both the
-// END:VCALENDAR and EOF paths) so that ordering of the properties within
-// the stream does not matter — only their presence.
+// renderCalendarTable returns a two-column table, quoting non-printable values
+// so a decoded newline or other character does not silently drop a row.
+func renderCalendarTable(header [2]string, rows [][2]string) string {
+	// Create the table with the requested headers.
+	tbl, err := tstable.New(header[:])
+	// Report an invalid header in the rendered output.
+	if err != nil {
+		// Retain the diagnostic from table creation.
+		return fmt.Sprintf("<error creating table: %v>", err)
+	}
+	// Render fields in declaration order.
+	for _, row := range rows {
+		// Keep printable values unchanged for the normal display and golden output.
+		if err := tbl.AddRow(row[:]); err != nil {
+			// The labels and row widths are fixed; escape the offending field value.
+			row[1] = strconv.Quote(row[1])
+			// Retry with a printable representation of the original value.
+			if err := tbl.AddRow(row[:]); err != nil {
+				// Report an unexpected rendering failure instead of dropping a row.
+				return fmt.Sprintf("<error rendering table row %q: %v>", row[0], err)
+			}
+		}
+	}
+	// Return the full table once all rows have been added.
+	return tbl.String()
+}
+
+// validateRequiredFields returns an error if cal lacks PRODID or VERSION.
 func (cal Calendar) validateRequiredFields() error {
-	// PRODID is required. parseProdID rejects malformed values, but a
-	// calendar that never had a PRODID line leaves cal.ProdId as the
-	// zero value (Registered=false, all strings empty). Detect that by
-	// checking the Organisation field: a real PRODID always has a
-	// non-empty organisation component (the second "//"-delimited field),
-	// because parseProdID requires exactly four components.
+	// Treat a product identifier without any descriptive fields as missing.
 	if cal.ProdId.Organisation == "" && cal.ProdId.Product == "" && cal.ProdId.Language == "" {
-		return tserr.InvalidFormat("missing required PRODID in VCALENDAR")
+		// Report the missing product identifier.
+		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VCALENDAR", Detail: "missing required PRODID"})
 	}
-	// VERSION is required. RFC 5545 §3.6.9 does not mandate a specific
-	// value, only that the property be present, so an empty string is
-	// treated as "absent".
+	// Treat an empty version as missing without checking the version number.
 	if cal.Version == "" {
-		return tserr.InvalidFormat("missing required VERSION in VCALENDAR")
+		// Report the missing version.
+		return tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VCALENDAR", Detail: "missing required VERSION"})
 	}
+	// Both required fields are present.
 	return nil
 }
