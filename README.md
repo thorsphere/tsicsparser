@@ -9,25 +9,24 @@
 
 ---
 
-**tsicsparser** is a minimalist Go parser for economic calendars. Extracts events timezone-safely from ICS streams into clean UTC Go types.
+**tsicsparser** is a Go library that reads economic-calendar iCalendar (`.ics`) streams and returns events with UTC timestamps. It supports a subset of RFC 5545 and uses embedded timezone rules rather than the host timezone database.
 
 ---
 
 ## Features
 
-- **Single-function API**: `Parse(r io.Reader, name string)` turns any ICS stream into a fully-populated `Calendar`.
-- **Timezone-safe UTC conversion**: parses `VTIMEZONE` components (including `DAYLIGHT`/`STANDARD` transition rules and their `RRULE`s) and resolves `TZID` parameters on `DTSTART`/`DTEND` to convert every event into UTC `time.Time` values.
-- **Ordering-independent**: a two-pass parser buffers `VEVENT` blocks, so events may reference a `TZID` whose `VTIMEZONE` appears later in the stream.
-- **RFC 5545 compliant details**:
+- **Stream-based API**: use `Parse` to extract supported fields from the first `VCALENDAR`, or `NewICSScanner` to read unfolded lines without parsing components.
+- **UTC conversion**: converts `DTSTART` and `DTEND` with a `TZID` using the calendar's embedded `VTIMEZONE` rules. A referenced timezone may appear after the event.
+- **Supported iCalendar features**:
   - Line folding/unfolding per §3.1, with UTF-8 BOM stripping.
-  - `DURATION` values per §3.3.6 (e.g. `PT1H30M`, `P1DT2H`, `P7W`, signed durations), with overflow protection.
+  - Positive event `DURATION` values (e.g. `PT1H30M`, `P1DT2H`, `P7W`), with overflow protection. Weeks must stand alone, and specifying hours and seconds together requires an explicit minute component (e.g. `PT1H0M2S`).
+    For all-day events (`DTSTART;VALUE=DATE`), use a day or week duration such as `P1D` or `P2W`; time components are rejected even if they add up to whole days (e.g. use `P1D` instead of `PT24H`).
   - All-day events (`VALUE=DATE`), normalized to midnight UTC with an exclusive `End`.
-  - `DTSTART`/`DTEND` value-type matching and required-`DTSTART` validation per §3.6.1.
-  - `RRULE` syntactic validation per §3.3.10 (`FREQ` required; `UNTIL` and `COUNT` are mutually exclusive).
+  - `DTSTART` is required. If given, `DTEND` must match the value type of `DTSTART`, be strictly later, and not appear alongside `DURATION`.
+  - Basic event `RRULE` syntax checks: no repeated parts, a required `FREQ`, positive `COUNT`/`INTERVAL` values, and mutually exclusive `UNTIL` and `COUNT`.
   - Nested sub-components such as `VALARM` are consumed and discarded safely.
-- **Structured output**: `Calendar`, `Event`, `Timezone`, `TimezoneRule`, `ProdId`, and `RRule` types, all with `String()` renderers for easy debugging and logging.
-- **Robust error handling**: descriptive, typed errors via [`tserr`](https://pkg.go.dev/github.com/thorsphere/tserr), so failures are easy to classify and report.
-- **Zero external runtime dependencies beyond the thorsphere toolchain**: no heavyweight calendar framework, no database, just parsing.
+- **Structured output**: inspect the returned `Calendar` and its events directly, or use `Calendar.String()` for a debug table.
+- **Typed parsing errors**: parser diagnostics use [`tserr`](https://pkg.go.dev/github.com/thorsphere/tserr). I/O errors from the reader can be returned unchanged.
 
 ---
 
@@ -35,7 +34,7 @@
 
 ### Prerequisites
 
-- Go **1.26.1** or newer.
+- Go **1.27.5** or newer, as declared in [`go.mod`](go.mod).
 
 ### Installation
 
@@ -46,6 +45,8 @@ go get github.com/thorsphere/tsicsparser
 ---
 
 ## Usage
+
+`Parse(r io.Reader, name string) (*Calendar, error)` reads from `r`. The caller opens and closes the input; `name` labels the source in errors and is not a path the library opens. `Parse` returns the first complete `VCALENDAR` without validating trailing content. It may read ahead, so don't call it repeatedly on the same reader to parse concatenated calendars.
 
 ```go
 package main
@@ -69,31 +70,36 @@ func main() {
         panic(err)
     }
 
-    fmt.Println("Calendar:", cal.Name)
     fmt.Print(cal.String())
 }
 ```
+
+  Use `testdata/cal.ics` as the input path to try the example below.
 
 ### Key types
 
 | Type | Description |
 | --- | --- |
 | `Calendar` | Top-level result: `ProdId`, `Version`, `Calscale`, `Method`, `Name`, `Timezones`, `Events`. |
-| `Event` | `Uid`, `Summary`, `Location`, `Start`/`End` (UTC), `RRule` (raw), `AllDay`. |
+| `Event` | `Uid`, `Summary`, `Location`, `Start`/`End` (UTC), `RRule` (unfolded text), `AllDay`. |
 | `Timezones` / `Timezone` | Declared `VTIMEZONE` blocks; `Timezones.Lookup(tzid)` resolves a TZID. |
 | `TimezoneRule` | A `STANDARD` or `DAYLIGHT` transition rule with offsets, `TZName`, and optional `RRule`. |
+| `RRule` | Structured recurrence rule for a timezone observance, distinct from the `Event.RRule` string. |
 | `ProdId` | Parsed `PRODID` (`Registered`, `Organisation`, `Product`, `Language`). |
+
+### Event end times
+
+An explicit `DTEND` must be later than `DTSTART`, and a `DURATION` must be positive. To specify an end, supply one of these properties, not both. If both are absent, `End` equals `Start` for timed events and defaults to the next midnight UTC (exclusive) for all-day events.
 
 ### Notes on recurring events
 
-`Event.RRule` holds the raw RFC 5545 §3.3.10 recurrence rule **verbatim** — it is *not* expanded. `Start` and `End` describe only the first occurrence (`DTSTART`); recurrence expansion is the caller's responsibility.
-
+`Event.RRule` preserves the unfolded property value, without the property name or parameters. The parser checks basic syntax but does not expand event recurrences. `Start` and `End` describe the occurrence specified by `DTSTART`. For a recurrence that must keep the same local wall-clock time across offset changes, retain the original local `DTSTART` and `TZID` from the input; `Event` does not expose them.
 
 ---
 
 ## Example
 
-Given this ICS stream from [cal.ics](cal.ics)
+This example uses [cal.ics](testdata/cal.ics). Its calendar-level `SUMMARY` supplies the display name because `NAME` is absent.
 <br>
 <details>
   <summary>See the ICS stream</summary>
@@ -129,7 +135,6 @@ SEQUENCE:1
 CLASS:PUBLIC
 UID:f89911a7-b3e1-475b-9b35-972f1562d6c8
 DTSTART;TZID=US-Eastern:20200102T100000
-DURATION:PT0M
 SUMMARY:Test event 1
 LOCATION:Washington\, DC
 TRANSP:TRANSPARENT
@@ -140,7 +145,6 @@ SEQUENCE:1
 CLASS:PUBLIC
 UID:7a3a1dd7-156f-4781-9643-b2dd122320e6
 DTSTART;TZID=US-Eastern:20200103T100000
-DURATION:PT0M
 SUMMARY:Test event 2
 LOCATION:Washington\, DC
 TRANSP:TRANSPARENT
@@ -228,7 +232,7 @@ END:VCALENDAR
 </details>
 <br>
 
-`tsicsparser.Parse` returns a `Calendar` in string form as in [cal.golden](testdata/cal.golden)
+`Parse` returns a `*Calendar`. Calling `cal.String()` produces the debug output in [cal.golden](testdata/cal.golden).
 
 <details>
 <summary>See the `Calendar` in string form</summary>
@@ -321,8 +325,7 @@ END:VCALENDAR
   │  UID       │  7fbb0f90-0933-49aa-b  │
   │            │  76f-273e4445ce3e      │
   ├────────────┼────────────────────────┤
-  │  Summary   │  Test recurring        │
-  │            │  event                 │
+  │  Summary   │  Test recurring event  │
   │  Location  │  Washington, DC        │
   │  Start     │  2025-01-06T14:00:00Z  │
   │  End       │  2025-01-06T14:30:00Z  │
@@ -333,8 +336,8 @@ END:VCALENDAR
   │  UID       │  a6ebd88c-4610-479a-a  │
   │            │  78e-2387b3e95ed7      │
   ├────────────┼────────────────────────┤
-  │  Summary   │  Test recurring        │
-  │            │  event with until      │
+  │  Summary   │  Test recurring event  │
+  │            │  with until            │
   │  Location  │  Washington, DC        │
   │  Start     │  2025-03-03T14:00:00Z  │
   │  End       │  2025-03-03T14:45:00Z  │
@@ -356,7 +359,7 @@ END:VCALENDAR
 </details>
 <br>
 
-The local time in `US-Eastern` is correctly converted to `UTC` using the calendar's own `VTIMEZONE` rules. There is no reliance on the host system's timezone database.
+The event `Start` and `End` rows show UTC instants converted using the embedded `US-Eastern` rules. In contrast, a timezone rule's `DTStart` row represents a local transition time stored in `time.UTC`; its printed `Z` does not mean the transition occurred at that UTC instant.
 
 ---
 
@@ -366,30 +369,41 @@ This package is deliberately minimal. The following limitations are by design or
 
 ### Recurrence
 
-- **`RRULE` is never expanded.** `Event.RRule` stores the raw rule verbatim; `Start`/`End` describe only the first occurrence. Recurrence expansion is the caller's responsibility.
-- **`RDATE`, `EXDATE`, and `RECURRENCE-ID` are ignored.** Exception dates and additional occurrence dates defined via these properties are not reflected in the output.
-- **Timezone `RRULE`s support only a subset** of RFC 5545: `FREQ`, `BYMONTH`, and `BYDAY` (e.g. `FREQ=YEARLY;BYMONTH=3;BYDAY=2SU`). Other parts are accepted syntactically but not interpreted.
+- **Event recurrence validation is limited.** For example, the parser does not validate `BY*` values or check `UNTIL` against `DTSTART`.
+- **`RDATE`, `EXDATE`, and `RECURRENCE-ID` are ignored.** Additional dates and exclusions are not applied. An override supplied as a separate `VEVENT` can still appear as a standalone event; it is not linked to the series.
+- **Timezone `RRULE`s support only a subset** of RFC 5545: `FREQ=YEARLY`, a single ordinal `BYDAY`, and an optional single `BYMONTH` (e.g. `FREQ=YEARLY;BYMONTH=3;BYDAY=2SU`). If `BYMONTH` is omitted, the parser uses the `DTSTART` month. Other parts, including `UNTIL`, `BYMONTHDAY`, and `INTERVAL`, cause a parse error instead of being ignored. This restriction does not apply to event rules.
 
 ### Components & properties
 
-- **Only `VEVENT` and `VTIMEZONE` are extracted.** Other top-level components (`VTODO`, `VJOURNAL`, `VFREEBUSY`, ...) are consumed and silently discarded.
+- **Only `VEVENT` and `VTIMEZONE` are extracted.** Well-formed unsupported components (`VTODO`, `VJOURNAL`, `VFREEBUSY`, ...) are consumed and discarded. Mismatched `BEGIN` and `END` markers are rejected even inside skipped components.
 - **Nested sub-components such as `VALARM` are discarded** — alarms are not modeled.
 - **Only a subset of event properties is captured**: `UID`, `SUMMARY`, `LOCATION`, `DTSTART`, `DTEND`, `DURATION`, and `RRULE`. Everything else (`DESCRIPTION`, `CATEGORIES`, `ATTENDEE`, `ORGANIZER`, `CLASS`, `TRANSP`, ...) is ignored.
-- **A single `VCALENDAR` per stream.** Nested or repeated `BEGIN:VCALENDAR` blocks are rejected as invalid.
+- **Property parameters do not hide supported values.** For example, `SUMMARY;LANGUAGE=en:Rates` yields `Summary: "Rates"`; `LANGUAGE` and `ALTREP` are not exposed. Parameterized `RRULE` properties undergo the same validation as bare `RRULE` properties.
+- **Calendar display names use `NAME`.** Parameters such as `LANGUAGE` are accepted but not exposed. A legacy calendar-level `SUMMARY` supplies a fallback only if `NAME` is absent.
+- **Nested `VCALENDAR` components are rejected.**
+- **`PRODID` uses a structured subset.** This parser expects the `+//Organisation//Product//Language` or `-//Organisation//Product//Language` form, although RFC 5545 permits other text values.
 
 ### Timezone handling
 
-- **No host timezone database fallback.** A `TZID` referenced by `DTSTART`/`DTEND` must be declared by a `VTIMEZONE` in the same calendar; otherwise parsing fails with a `NotFound` error.
+- **No host timezone database fallback.** For a local date-time such as `DTSTART;TZID=US-Eastern:20250106T090000`, the same calendar must declare the `TZID` in a `VTIMEZONE`; otherwise parsing fails with a `NotFound` error. Use `DTSTART:20250106T140000Z` for a UTC date-time or `DTSTART;VALUE=DATE:20250106` for an all-day date, both without a `TZID`.
+- **Embedded timezone definitions must be unambiguous.** Each `VTIMEZONE` requires one nonempty `TZID` (unique within the calendar, with case-sensitive matching) and at least one `STANDARD` or `DAYLIGHT` observance. Each observance requires exactly one local `DTSTART` (without `TZID` or `Z`), one `TZOFFSETFROM`, and one `TZOFFSETTO`. Offsets accept `±HHMM` and `±HHMMSS`; zero must be written as `+0000` or `+000000`. Inputs that previously relied on missing fields or duplicate definitions must supply complete observances and unique IDs.
 - **Floating times are rejected.** A `DATE-TIME` without a `Zulu` suffix or `TZID` parameter is an error, since it cannot be converted to UTC.
-- **At most one `DAYLIGHT` and one `STANDARD` rule are used per timezone.** If a `VTIMEZONE` declares multiple rule pairs (e.g. for historical offset changes), only the last of each type is consulted.
-- **Historical transitions are approximated.** Transition times are computed from the rule's `RRULE` for the event's year; dates before the rule's first effective `DTSTART` may resolve to an incorrect offset.
+- **Conversion uses at most one `DAYLIGHT` and one `STANDARD` rule per timezone.** All observances are retained, but only the last of each type is used for conversion. The selected pair must have reciprocal offsets: each rule's `TZOFFSETTO` must match the other rule's `TZOFFSETFROM`.
+- **Historical transitions are approximated.** A lone observance supplies its `TZOFFSETTO` year-round. For a pair, both transitions must be computable in the local year being converted, even if it precedes the observance's `DTSTART`; a fifth-weekday rule, for example, can have no occurrence in that year. An observance without an `RRULE` in such a pair repeats the `DTSTART` month and day rather than taking effect only once.
+- **Daylight-saving boundaries follow RFC 5545 §3.3.5 for a supported rule pair.** Skipped local times use the offset before the clock advances, and repeated local times resolve to their first occurrence. For example, `02:30` in the US Eastern spring-forward gap resolves to `07:30Z` rather than `06:30Z` as in earlier versions. Use a `Z` suffix to specify an exact UTC instant, including the second occurrence of a repeated local time.
+- **Day and week durations use fixed elapsed time.** For timed events, `P1D` and `P1W` add 24 hours and seven 24-hour days to the UTC start, respectively. Across an offset change, use an explicit `DTEND` if the event must end at a particular local wall time.
 - **All-day events are normalized to midnight UTC.** Per RFC 5545, `DATE` values are floating; this package treats them as UTC, which may shift the calendar day for non-UTC viewers.
 
 ### Input & scale
 
-- **Whole-stream parsing.** The calendar is fully buffered (two-pass) before events are resolved; there is no streaming/incremental API.
-- **10 MB maximum line size** (after unfolding). Longer lines cause a scan error.
-- **Text unescaping is applied to every content line**, not only to text-typed properties, which may alter values containing RFC 5545 escape sequences in non-text fields.
+- **Two-pass event parsing.** Event bodies in the first calendar are buffered until its timezone definitions are available. There is no incremental event API.
+- **10 MiB (10,485,760 bytes) per unfolded content line.** The limit excludes the leading UTF-8 BOM, line endings, and the single space or tab removed from each continuation. Oversized lines cause an error rather than being truncated. This is not a total input size limit.
+
+## Reading unfolded lines
+
+For line-by-line processing, call `NewICSScanner(r, name)`, loop while `Scan()` returns `true`, and read each line with `Text()`. Check `Err()` after the loop. The scanner accepts CRLF and LF line endings, strips a leading UTF-8 BOM, and unfolds continuations without validating calendar components or decoding escapes. For example, `Text()` returns `LOCATION:Washington\, DC` instead of `LOCATION:Washington, DC`.
+
+`Parse` decodes supported RFC 5545 `TEXT` property values once, after unfolding, without applying `TEXT` decoding to parameters or other value types.
 
 ---
 
@@ -397,26 +411,22 @@ This package is deliberately minimal. The following limitations are by design or
 
 - [Go Package Documentation](https://pkg.go.dev/github.com/thorsphere/tsicsparser) — Complete API reference
 - [Open Source Insights](https://deps.dev/go/github.com%2Fthorsphere%2Ftsicsparser) — Dependency analysis
+- [Contributing](CONTRIBUTING.md) — Where to report bugs, suggest features, and ask questions
+- [Security policy](SECURITY.md) — How to report a vulnerability privately
 
 ---
 
 ## ⚖️ License & Commercial Usage
 
-Copyright (c) 2026 thorsphere. All rights reserved.
+Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
 
-This project is licensed under the **Functional Source License v1.1 (FSL-1.1-ALv2)**. 
-
-* The use, modification, and redistribution of this Go package is completely free for private, educational, non-commercial, and internal purposes. 
-* If you are a company or institution looking to use this package in a commercial product, service, or business environment, you must secure a commercial license.
-* Each version of this software automatically converts to the fully open-source Apache License, Version 2.0 on the second anniversary of its release.
-
-For full details, please see the [LICENSE](LICENSE.md) file.
+This project is publicly available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md) (`PolyForm-Noncommercial-1.0.0`). That license permits noncommercial purposes and certain uses by qualifying organizations. If your intended use is not permitted by the public license, contact thorsphere for a separate license.
 
 ### 💼 Commercial Licensing & Inquiries
 
-To purchase a commercial license or discuss support options, please reach out directly:
+To purchase a commercial license or discuss custom terms, please reach out directly:
 
-* 📩 **Contact:** business at thorsphere dot com
-* 💬 **Response Time:** Usually within a couple of business days.
+- 📩 **Contact:** business at thorsphere dot com
+- 💬 **Response Time:** Usually within a couple of business days.
 
 *Please include your company name and a brief overview of your use case so I can provide the right licensing details.*
