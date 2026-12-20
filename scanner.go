@@ -1,6 +1,9 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tsicsparser
 
 // Import necessary packages for ICS parsing and error handling.
@@ -12,128 +15,187 @@ import (
 	"github.com/thorsphere/tserr" // Import the tserr package for error handling.
 )
 
-// Define a constant for the maximum buffer size.
-const (
-	maxBufferSize = 10 * 1024 * 1024 // 10MB max capacity
-)
+// maxUnfoldedLineSize is the maximum content-line length in bytes after unfolding.
+const maxUnfoldedLineSize = 10 * 1024 * 1024
 
-// ICSScanner is a scanner that reads lines from an ICS file,
-// handling line folding according to the ICS specification.
+// maxBufferSize is the physical-line buffer ceiling, including space for a
+// UTF-8 BOM, a fold marker, and CRLF so framing does not count against the limit.
+const maxBufferSize = maxUnfoldedLineSize + 3 + 1 + 2
+
+// ICSScanner reads unfolded iCalendar content lines. The zero value yields no
+// lines and no error; use NewICSScanner to read from an input stream.
+// It accepts CRLF or LF line endings and rejects content lines longer than
+// 10 MiB after unfolding, without returning a truncated line.
 type ICSScanner struct {
-	scanner     *bufio.Scanner // The underlying bufio.Scanner that reads from the input stream.
-	name        string         // The name of the ICS file or source being scanned.
-	currentLine string         // The current line that has been scanned and is returned by Text().
-	nextLine    string         // The next line that has been scanned and is ready to be processed.
-	hasLooked   bool           // A flag indicating whether we have looked ahead to the next line.
-	currentErr  error          // Any error that occurred during scanning.
+	scanner      *bufio.Scanner // The underlying bufio.Scanner that reads from the input stream.
+	name         string         // The name of the ICS file or source being scanned.
+	currentLine  string         // The current line that has been scanned and is returned by Text().
+	nextLine     string         // The next line that has been scanned and is ready to be processed.
+	hasLooked    bool           // A flag indicating whether we have looked ahead to the next line.
+	currentErr   error          // Any error that occurred during scanning.
+	overlongFold bool           // Whether the physical buffer filled while reading a continuation.
 }
 
-// NewICSScanner creates a new ICSScanner that reads from the provided io.Reader.
+// NewICSScanner returns a scanner for r that skips a leading UTF-8 BOM. The
+// name identifies the source. If r is nil, the scanner reports an error.
 func NewICSScanner(r io.Reader, name string) *ICSScanner {
-	// Return a new ICSScanner that reads from the provided io.Reader.
-	// The scanner will handle line folding according to the ICS specification.
-	// Create a new bufio.Reader to read from the provided io.Reader.
-	br := bufio.NewReader(r)
-	// Strip UTF-8 BOM, if present
-	if bom, err := br.Peek(3); err == nil && string(bom) == "\xef\xbb\xbf" {
-		_, _ = br.Discard(3) // strip UTF-8 BOM
+	// Reject a nil reader rather than passing it to bufio.Scanner.
+	if r == nil {
+		// Return a stopped scanner with an error available through Err.
+		return &ICSScanner{name: name, currentErr: tserr.NilPtr()}
 	}
-	// Create a new bufio.Scanner to read from the bufio.Reader that has stripped the BOM, if present.
-	scanner := bufio.NewScanner(br)
-	// Allocate a larger buffer (e.g., 1MB) to handle large attachments or descriptions
+	// Let bufio.Scanner own all input reads and their errors.
+	scanner := bufio.NewScanner(r)
+	// Keep the split function's lookahead status on the returned scanner.
+	s := &ICSScanner{scanner: scanner, name: name}
+	// Strip a BOM only at the start of the input.
+	first := true
+	// Use the standard line splitter after handling the BOM prefix.
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		// Later physical lines must not lose any bytes beyond their line endings.
+		if !first {
+			// Split a regular CRLF or LF line.
+			advance, token, err := bufio.ScanLines(data, atEOF)
+			// At the buffer ceiling a missing terminator will cause a physical-line error.
+			if advance == 0 && len(data) == maxBufferSize {
+				// Record whether the oversized physical line belongs to the current content line.
+				s.overlongFold = data[0] == ' ' || data[0] == '\t'
+			}
+			// Return the standard split result.
+			return advance, token, err
+		}
+		// Spell the UTF-8 BOM as bytes so it need not be valid text on a short read.
+		const bom = "\xef\xbb\xbf"
+		// Wait only if the bytes received so far could be a partial BOM.
+		if !atEOF && len(data) < len(bom) && string(data) == bom[:len(data)] {
+			// Request more bytes without consuming the partial prefix.
+			return 0, nil, nil
+		}
+		// Keep the input intact unless it starts with a complete BOM.
+		skip := 0
+		// Check for the complete prefix once enough input is available.
+		if len(data) >= len(bom) && string(data[:len(bom)]) == bom {
+			// Exclude the BOM from the first physical line.
+			skip = len(bom)
+		}
+		// Split the first line, excluding any BOM.
+		advance, token, err := bufio.ScanLines(data[skip:], atEOF)
+		// Keep the prefix buffered while the first physical line is incomplete.
+		if advance == 0 && !atEOF {
+			// Request more input without committing to a new stream position.
+			return 0, token, err
+		}
+		// Commit the first split, including a stream that contains only a BOM.
+		first = false
+		// Account for the skipped bytes without including them in the token.
+		return skip + advance, token, err
+	})
+	// Preallocate 64 KiB for physical lines.
 	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, maxBufferSize) // max capacity
-	// Return a new ICSScanner that reads from the provided io.Reader.
-	return &ICSScanner{
-		scanner: scanner,
-		name:    name,
-	}
+	// Allow the buffer to grow for long physical lines.
+	scanner.Buffer(buf, maxBufferSize)
+	// Return the initialized scanner.
+	return s
 }
 
-// Scan reads the next line from the input stream, handling line folding according
-// to the ICS specification. Lines of text SHOULD NOT be longer than 75 octets,
-// excluding the line break. Long content lines SHOULD be split into a multiple line
-// representations using a line "folding" technique. That is, a long line can be split
-// between any two characters by inserting a CRLF immediately followed by a single
-// linear white-space character (i.e., SPACE or HTAB). Any sequence of CRLF followed
-// immediately by a single linear white-space character is ignored (i.e., removed)
-// when processing the content type.
+// Scan advances to the next unfolded content line and reports whether one was
+// read. It removes exactly one leading space or tab from each continuation.
+// It reads ahead to find continuations and may have an error to report even
+// after returning a line.
+// After Scan returns false, call Err to distinguish EOF from a scanning error.
 func (s *ICSScanner) Scan() bool {
-	// If the scanner is nil, we cannot continue scanning, so we return false.
-	if s == nil {
+	// Stop if the scanner is absent or a previous read failed.
+	if s == nil || s.currentErr != nil {
+		// No line can be delivered in either case.
 		return false
 	}
-	// If the current error is not nil, we cannot continue scanning, so we return false.
-	if s.currentErr != nil {
-		// If there is an error, we cannot continue scanning, so we return false.
-		return false
-	}
-	// Read the next line from the scanner, handling lookahead and
-	// returning the line and a boolean indicating success.
+	// Start with the next physical line, which may already be buffered as lookahead.
 	line, ok := s.readLine()
-	// If we cannot read the next line, we return false to indicate that we cannot continue scanning.
+	// Stop if no physical line is available.
 	if !ok {
+		// Nothing was read for this content line.
 		return false
 	}
-	// Peek at the next line to see if it is a folded line (i.e., starts with a space or tab).
-	peek, ok := s.readLine()
-	// If the next line is a folded line, we need to combine it with the current line.
-	if ok && len(peek) > 0 && (peek[0] == ' ' || peek[0] == '\t') {
-		// String builder to efficiently concatenate the current line with the folded lines.
-		var b strings.Builder
-		// Write the current line to the string builder.
-		b.WriteString(line)
-		// Write the next line to the string builder, skipping the leading space/tab.
-		b.WriteString(peek[1:])
-		// Continue reading and combining folded lines until we reach a line that is not folded.
-		for {
-			// Peek at the next line to see if it is a folded line (i.e., starts with a space or tab).
-			peek, ok = s.readLine()
-			// If the next line is not a folded line, we need to store it for the next Scan() call.
-			if !ok || len(peek) == 0 || (peek[0] != ' ' && peek[0] != '\t') {
-				// If ok is true, we have a valid next line that is not folded,
-				// so we store it for the next Scan() call.
-				if ok {
-					// Store it for the next Scan() call.
-					s.nextLine = peek
-					// Set hasLooked to true to indicate that
-					// we have looked ahead and have a next line.
-					s.hasLooked = true
-				}
-				// Set the current line to the combined line
-				s.currentLine = b.String()
-				// Return true to indicate that we have successfully scanned a line.
-				return true
+	// Count only the bytes returned by the splitter, without the BOM or line ending.
+	size := len(line)
+	// Reject an oversized first physical line without reading ahead.
+	if size > maxUnfoldedLineSize {
+		// Record the limit error without publishing the oversized line.
+		s.currentErr = tserr.TooLarge(&tserr.TooLargeArgs{F: "unfolded content line", Actual: int64(size), MaxBytes: maxUnfoldedLineSize})
+		// No content line is available.
+		return false
+	}
+	// Allocate a builder only if a continuation is found.
+	var unfolded strings.Builder
+	// Track whether the first physical line has been copied into the builder.
+	folded := false
+	// Read ahead until the next content line or the end of the available input.
+	for {
+		// Read one physical line beyond the accumulated content.
+		next, ok := s.readLine()
+		// Stop unfolding at EOF or a read error.
+		if !ok {
+			// A continuation that exceeds the physical buffer also exceeds the unfolded limit.
+			if s.overlongFold && s.currentErr == bufio.ErrTooLong {
+				// Report the unfolded limit using the bytes already seen as a lower bound.
+				s.currentErr = tserr.TooLarge(&tserr.TooLargeArgs{F: "unfolded content line prefix", Actual: int64(size) + maxBufferSize - 1, MaxBytes: maxUnfoldedLineSize})
+				// Do not publish the partial content line.
+				return false
 			}
-			// Combine it with the current line.
-			b.WriteString(peek[1:])
+			break
 		}
+		// Save the next non-continuation, including a blank physical line.
+		if next == "" || (next[0] != ' ' && next[0] != '\t') {
+			// Buffer the line for the next Scan call.
+			s.nextLine = next
+			// Mark the lookahead as present even if it is empty.
+			s.hasLooked = true
+			// The current content line is complete.
+			break
+		}
+		// Include the continuation bytes but not its first space or tab.
+		size += len(next) - 1
+		// Stop before copying any bytes from the continuation that crosses the limit.
+		if size > maxUnfoldedLineSize {
+			// Record the size reached so far without publishing the incomplete line.
+			s.currentErr = tserr.TooLarge(&tserr.TooLargeArgs{F: "unfolded content line", Actual: int64(size), MaxBytes: maxUnfoldedLineSize})
+			// No content line is available.
+			return false
+		}
+		// Copy the first physical line only when a fold is present.
+		if !folded {
+			// Append the first line; strings.Builder.WriteString always returns nil.
+			unfolded.WriteString(line)
+			// Keep subsequent continuations from copying the first line again.
+			folded = true
+		}
+		// Append the continuation after removing exactly its first whitespace byte.
+		unfolded.WriteString(next[1:])
 	}
-	// If we have a valid next line that is not folded, we need to store it for the next Scan() call.
-	if ok {
-		s.nextLine = peek
-		// Set hasLooked to true to indicate that we have looked ahead and have a next line.
-		s.hasLooked = true
+	// Use the assembled text only if at least one continuation was consumed.
+	if folded {
+		// Replace the original physical line with the unfolded content.
+		line = unfolded.String()
 	}
-	// Set the current line to the line we just read.
+	// Publish the content line for Text.
 	s.currentLine = line
 	// Return true to indicate that we have successfully scanned a line.
 	return true
 }
 
-// Text returns the current line of text that has been scanned and combined, including any folded lines.
+// Text returns the current unfolded content line with escape sequences intact.
 func (s *ICSScanner) Text() string {
 	// If the scanner is nil, we cannot return any text, so we return an empty string.
 	if s == nil {
 		return ""
 	}
-	// Return the current line of text that has been scanned and combined, including any folded lines.
+	// Return the unfolded line without interpreting content escapes.
 	return s.currentLine
 }
 
-// Err returns any I/O errors that occurred during scanning.
+// Err returns the first scanning error, if any, or an error for a nil receiver.
 func (s *ICSScanner) Err() error {
-	// If the scanner is nil, we cannot return any errors, so we return nil.
+	// Report a nil receiver as an error.
 	if s == nil {
 		return tserr.NilPtr()
 	}
@@ -141,24 +203,26 @@ func (s *ICSScanner) Err() error {
 	return s.currentErr
 }
 
-// readLine reads the next line from the scanner, handling lookahead
-// and returning the line and a boolean indicating success.
+// readLine returns the next physical line and reports whether one was read.
 func (s *ICSScanner) readLine() (string, bool) {
-	// If the scanner is nil, we cannot read any lines, so we return an empty string and false.
-	if s == nil {
+	// A nil or uninitialized scanner has no physical lines.
+	if s == nil || s.scanner == nil {
+		// Report that no line was read.
 		return "", false
 	}
-	// If we have already looked ahead and have a next line, we return that line.
+	// Serve buffered lookahead before reading from the input.
 	if s.hasLooked {
-		// If we have already looked ahead and have a next line, we return that line.
-		s.hasLooked = false
-		return s.nextLine, true
+		// Keep the line while clearing the lookahead slot.
+		line := s.nextLine
+		// Release the buffered string and mark the slot empty.
+		s.nextLine, s.hasLooked = "", false
+		// Return the buffered physical line.
+		return line, true
 	}
 	// If we haven't looked ahead, we read the next line from the scanner.
 	if s.scanner.Scan() {
-		// If we can read the next line, we return the cleaned and unescaped line
-		// and true to indicate success.
-		return unescapeText(cleanLine(s.scanner.Text())), true
+		// The line splitter already removed the line ending; preserve the remaining bytes.
+		return s.scanner.Text(), true
 	}
 	// If we cannot read the next line, we check if there was an error during scanning.
 	if err := s.scanner.Err(); err != nil {
@@ -168,26 +232,4 @@ func (s *ICSScanner) readLine() (string, bool) {
 	// If we cannot read the next line, we return an empty string and
 	// false to indicate that we cannot continue scanning.
 	return "", false
-}
-
-// cleanLine removes trailing carriage returns (\r) from the end of a line.
-func cleanLine(line string) string {
-	// Remove trailing carriage returns (\r) from the end of the line,
-	// as they are not part of the actual content.
-	return strings.TrimRight(line, "\r")
-}
-
-// unescapeText removes RFC 5545 escape characters from text fields
-func unescapeText(input string) string {
-	// Define the spec-mandated escape mappings
-	replacer := strings.NewReplacer(
-		`\,`, ",",
-		`\;`, ";",
-		`\\`, `\`,
-		`\n`, "\n",
-		`\N`, "\n",
-	)
-	// Replace the escape sequences in the input string with their corresponding characters
-	// and return the unescaped text.
-	return replacer.Replace(input)
 }
