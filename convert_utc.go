@@ -1,39 +1,29 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tsicsparser
 
-// Import necessary packages for time operations, string handling, and error management.
+// Import packages for date arithmetic, weekday parsing, and error reporting.
 import (
-	"fmt"     // For formatting error messages.
-	"strconv" // For parsing integers.
-	"strings" // For splitting strings.
-	"time"    // For time operations.
+	"fmt"     // Import fmt to format error details.
+	"strconv" // Import strconv to parse weekday ordinals.
+	"strings" // Import strings to normalize weekday abbreviations.
+	"time"    // Import time to calculate dates and apply UTC offsets.
 
-	"github.com/thorsphere/tserr" // For error handling.
+	"github.com/thorsphere/tserr" // Import tserr to report invalid timezone data.
 )
 
-// convertToUTC converts a local time to UTC using the given timezone.
-// It returns the converted time and an error if any. If the TZID is empty,
-// it returns an error. If the TZID does not match the timezone's TZID,
-// it returns an error. If the timezone has no rules, it returns an error.
-//
-// Offset selection convention:
-//
-//   - Only TZOffsetTo (the offset in effect AFTER a transition) is used to
-//     compute UTC. TZOffsetFrom (the offset BEFORE the transition) is not
-//     consulted; it is assumed to be the TZOffsetTo of the opposing rule.
-//     This package does not validate that TZOffsetFrom of one rule equals
-//     the TZOffsetTo of the other — malformed timezones where this
-//     invariant does not hold will produce incorrect (but deterministic)
-//     conversions.
-//
-//   - At a transition instant itself, the NEW offset (the one taking effect
-//     at that instant) is applied. That is, localTime == daylightTransition
-//     yields the daylight offset, and localTime == standardTransition
-//     yields the standard offset. This matches the common "the transition
-//     has just occurred" interpretation and is consistent across both
-//     hemispheres and both transition points.
+// convertToUTC returns the UTC instant for localTime, whose wall-clock fields
+// are stored in time.UTC, using the last observance of each type in tz.
+// It returns an error if tzid does not identify tz or if the selected rules
+// cannot provide an offset. A single selected rule supplies its TZOffsetTo
+// unconditionally; a pair must agree on the offsets before and after each
+// transition. For a pair, RFC 5545 §3.3.5 resolves skipped times using the
+// offset before the jump and repeated times to their first occurrence.
+// Coincident transitions use the daylight offset all year.
 func convertToUTC(localTime time.Time, tzid string, tz Timezone) (time.Time, error) {
 	// Return an error if the TZID is empty.
 	if tzid == "" {
@@ -41,159 +31,138 @@ func convertToUTC(localTime time.Time, tzid string, tz Timezone) (time.Time, err
 	}
 	// Return an error if the TZID does not match the timezone's TZID.
 	if tzid != tz.TZID {
-		return localTime, tserr.InvalidFormat(fmt.Sprintf("TZID mismatch: %s != %s", tzid, tz.TZID))
+		return localTime, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "TZID", Value: tzid, Detail: fmt.Sprintf("TZID mismatch: %s != %s", tzid, tz.TZID)})
 	}
 	// Return an error if the timezone has no rules.
 	if len(tz.Rules) == 0 {
-		return localTime, tserr.InvalidFormat("no rules in timezone")
+		return localTime, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "timezone", Value: tzid, Detail: "no rules in timezone"})
 	}
-	// Initialize pointers to Daylight and Standard rules.
-	var dr, sr *TimezoneRule
-	// Loop through the rules in the timezone to find Daylight and Standard rules.
+	// Track the last observance of each supported type.
+	var daylightRule, standardRule *TimezoneRule
+	// Visit the observances in declaration order.
 	for i := range tz.Rules {
+		// Reference the current observance without copying it.
 		rule := &tz.Rules[i]
+		// Ignore unrecognized observance types.
 		switch rule.Type {
 		case Daylight:
-			dr = rule
+			// Replace any previously selected daylight observance.
+			daylightRule = rule
 		case Standard:
-			sr = rule
+			// Replace any previously selected standard observance.
+			standardRule = rule
 		}
 	}
-	// If both Daylight and Standard rules do not exist, return an error.
-	if dr == nil && sr == nil {
-		return localTime, tserr.InvalidFormat("no daylight and no standard rule in timezone")
-	} else if dr == nil {
-		// Only a Standard rule exists, no DST transitions.
-		// Apply the Standard rule's TZOffsetTo directly to convert local time to UTC.
-		return localTime.Add(-time.Duration(sr.TZOffsetTo) * time.Second), nil
-	} else if sr == nil {
-		// Only a Daylight rule exists, no Standard transitions.
-		// Apply the Daylight rule's TZOffsetTo directly to convert local time to UTC.
-		return localTime.Add(-time.Duration(dr.TZOffsetTo) * time.Second), nil
+	// A single observance is treated as a fixed offset.
+	switch {
+	case daylightRule == nil && standardRule == nil:
+		// Reject a timezone with no recognized observance.
+		return localTime, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "timezone", Value: tzid, Detail: "no daylight and no standard rule in timezone"})
+	case daylightRule == nil:
+		// Use standard time year-round.
+		return localTime.Add(-time.Duration(standardRule.TZOffsetTo) * time.Second), nil
+	case standardRule == nil:
+		// Use daylight time year-round.
+		return localTime.Add(-time.Duration(daylightRule.TZOffsetTo) * time.Second), nil
 	}
-	// Validate that each rule's TZOffsetFrom matches the other
-	// rule's TZOffsetTo. This catches malformed VTIMEZONE blocks early.
-	if dr.TZOffsetFrom != sr.TZOffsetTo {
-		return localTime, tserr.InvalidFormat(fmt.Sprintf("DAYLIGHT TZOffsetFrom (%d) != STANDARD TZOffsetTo (%d)", dr.TZOffsetFrom, sr.TZOffsetTo))
+	// Check that the daylight transition starts from the standard offset.
+	if daylightRule.TZOffsetFrom != standardRule.TZOffsetTo {
+		// Report the inconsistent offset pair.
+		return localTime, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "timezone offsets", Value: tzid, Detail: fmt.Sprintf("DAYLIGHT TZOffsetFrom (%d) != STANDARD TZOffsetTo (%d)", daylightRule.TZOffsetFrom, standardRule.TZOffsetTo)})
 	}
-	if sr.TZOffsetFrom != dr.TZOffsetTo {
-		return localTime, tserr.InvalidFormat(fmt.Sprintf("STANDARD TZOffsetFrom (%d) != DAYLIGHT TZOffsetTo (%d)", sr.TZOffsetFrom, dr.TZOffsetTo))
+	// Check that the standard transition starts from the daylight offset.
+	if standardRule.TZOffsetFrom != daylightRule.TZOffsetTo {
+		// Report the inconsistent offset pair.
+		return localTime, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "timezone offsets", Value: tzid, Detail: fmt.Sprintf("STANDARD TZOffsetFrom (%d) != DAYLIGHT TZOffsetTo (%d)", standardRule.TZOffsetFrom, daylightRule.TZOffsetTo)})
 	}
-	// Both Daylight and Standard rules exist.
-	// Compute transition times for both rules in the year of localTime.
+	// Evaluate both transitions in the event's local calendar year.
 	year := localTime.Year()
-	// Compute the transition time for the Daylight rule in the year.
-	daylight, err := transitionTime(*dr, year)
+	// Find the daylight transition in that year.
+	daylight, err := transitionTime(*daylightRule, year)
+	// Check whether the daylight recurrence can provide a date.
 	if err != nil {
+		// Propagate the transition error.
 		return localTime, err
 	}
-	// Compute the transition time for the Standard rule in the year.
-	standard, err := transitionTime(*sr, year)
+	// Find the standard transition in that year.
+	standard, err := transitionTime(*standardRule, year)
+	// Check whether the standard recurrence can provide a date.
 	if err != nil {
+		// Propagate the transition error.
 		return localTime, err
 	}
-	// --- Unified offset selection (hemisphere-agnostic) ---
-	//
-	// Both hemispheres follow the same rule once the transitions are ordered:
-	//
-	//   - first  = the earlier transition in the year, with its rule (firstRule)
-	//   - second = the later  transition in the year, with its rule (secondRule)
-	//
-	//   Period              | Offset in effect
-	//   --------------------|---------------------------
-	//   before first        | secondRule.TZOffsetTo  (outside)
-	//   [first, second)     | firstRule.TZOffsetTo   (between)
-	//   at or after second  | secondRule.TZOffsetTo  (outside)
-	//
-	// Why this is correct for both hemispheres:
-	//
-	//   Northern: daylight < standard.
-	//     first=daylight (dr), second=standard (sr).
-	//     between  → dr.TZOffsetTo (Daylight)
-	//     outside → sr.TZOffsetTo (Standard)
-	//
-	//   Southern: standard < daylight.
-	//     first=standard (sr), second=daylight (dr).
-	//     between  → sr.TZOffsetTo (Standard)
-	//     outside → dr.TZOffsetTo (Daylight)
-	//
-	// Boundary convention (unchanged): at a transition instant, the NEW
-	// offset is selected. localTime == first falls into the "between" branch
-	// (firstRule's offset, which is the one taking effect at 'first');
-	// localTime == second falls into the "outside" branch (secondRule's
-	// offset, which is the one taking effect at 'second').
-	var first, second time.Time
-	var firstRule, secondRule *TimezoneRule
-	if daylight.Before(standard) {
-		first, firstRule = daylight, dr
-		second, secondRule = standard, sr
-	} else {
-		first, firstRule = standard, sr
-		second, secondRule = daylight, dr
+	// Start with the ordering typical of the northern hemisphere.
+	first, second := daylight, standard
+	// Keep each offset paired with its transition.
+	firstOffset, secondOffset := daylightRule.TZOffsetTo, standardRule.TZOffsetTo
+	// Reverse the order if standard comes first, including ties for compatibility.
+	if !daylight.Before(standard) {
+		// Put the standard transition first.
+		first, second = standard, daylight
+		// Put the standard offset first as well.
+		firstOffset, secondOffset = secondOffset, firstOffset
 	}
 
-	var offset int
-	switch {
-	case localTime.Before(first):
-		// Before the first transition: the second transition's offset is
-		// still in effect from the previous cycle.
-		offset = secondRule.TZOffsetTo
-	case !localTime.Before(second):
-		// At or after the second transition: the second transition's offset
-		// is in effect for the rest of the year.
-		offset = secondRule.TZOffsetTo
-	default:
-		// Between the two transitions: the first transition's offset is
-		// in effect.
-		offset = firstRule.TZOffsetTo
+	// The second offset applies both before the first transition and from the second onward.
+	offset := secondOffset
+	// The first offset applies only in the half-open interval between transitions.
+	if !localTime.Before(first) && localTime.Before(second) {
+		// Use the offset in effect after the first transition.
+		offset = firstOffset
+	}
+
+	// In a reciprocal pair, only the observance with the larger TZOffsetTo can advance the clock.
+	forward, forwardRule, backwardRule := daylight, daylightRule, standardRule
+	// Check for a forward jump into standard time rather than daylight time.
+	if standardRule.TZOffsetTo > daylightRule.TZOffsetTo {
+		// Use the standard transition as the possible gap start.
+		forward, forwardRule, backwardRule = standard, standardRule, daylightRule
+	}
+	// Compute the size of the gap from the actual offset change.
+	gap := time.Duration(forwardRule.TZOffsetTo-forwardRule.TZOffsetFrom) * time.Second
+	// Leave equal offsets and coincident transitions unchanged.
+	if gap > 0 && !daylight.Equal(standard) {
+		// For this wall time to be skipped, a gap must start in (localTime-gap, localTime].
+		lowerBound := localTime.Add(-gap)
+		// Check the preceding year only if its gap could reach this wall time.
+		if forward.After(localTime) && lowerBound.Year() < year {
+			// The pattern may have no occurrence in the preceding year, such as a fifth weekday.
+			previous, err := transitionTime(*forwardRule, year-1)
+			// Use only a preceding transition whose gap extends past this wall time.
+			if err == nil && previous.After(lowerBound) {
+				// Check whether the preceding transition also coincided with the opposite rule.
+				opposite, err := transitionTime(*backwardRule, year-1)
+				// A missing opposite occurrence cannot cancel the forward gap.
+				if err != nil || !previous.Equal(opposite) {
+					// Include the gap that carries over from the preceding year.
+					forward = previous
+				}
+			}
+		}
+		// Use the old offset within the gap, but not at its first valid time afterward.
+		if forward.After(lowerBound) && !forward.After(localTime) {
+			// Interpret the skipped local time using the offset before the jump.
+			offset = forwardRule.TZOffsetFrom
+		}
 	}
 
 	// Apply the offset to convert local time to UTC.
 	return localTime.Add(-time.Duration(offset) * time.Second), nil
 }
 
-// transitionTime computes the local datetime when a timezone rule takes effect
-// in the given year. It uses the rule's RRULE (if present) to determine the
-// recurring date, falling back to the rule's DTSTART for fixed transitions.
-//
-// Fixed (non-recurring) rules:
-//
-//   - Per RFC 5545, a sub-component without RRULE defines a one-time
-//     transition at its DTSTART. However, this package uses transitionTime
-//     to convert local times that may fall in any year. Returning DTSTART
-//     verbatim for a different year would yield a stale transition date and
-//     produce incorrect offset selection in convertToUTC.
-//
-//   - To handle this, a fixed rule's DTSTART is treated as a template: the
-//     month, day-of-month, and time-of-day are reused, but the year is
-//     replaced with the requested 'year'. This is correct for fixed-date
-//     transitions (e.g. "always January 1 at 00:00") and is a reasonable
-//     approximation for legacy rules that omit RRULE but intend annual
-//     recurrence.
-//
-//   - If the requested year differs from DTSTART's year and the rule is
-//     genuinely one-time (not annual), the reconstructed date is still a
-//     best-effort approximation. Callers requiring strict one-time
-//     semantics should validate rule.DTStart.Year() == year before relying
-//     on the result.
+// transitionTime returns rule's local transition in year, or an error if the
+// date does not exist. It preserves the time of day from DTSTART. When RRULE
+// is absent it repeats DTSTART's month and day for compatibility, rather than
+// treating DTSTART as a one-time transition as RFC 5545 specifies.
 func transitionTime(rule TimezoneRule, year int) (time.Time, error) {
-	// If the rule has no recurrence rule, the transition is a fixed one.
-	// Reconstruct it for the requested year using DTStart's month, day,
-	// and time-of-day as a template, so that convertToUTC compares against
-	// a transition date in the same year as localTime.
+	// Use the DTSTART date as a template when no RRULE is present.
 	if rule.RRule == nil {
-		// Fast path: the requested year matches DTStart's year, so return
-		// DTStart verbatim. This preserves exact behavior for the common
-		// case and avoids any rounding from the Date reconstruction.
+		// Check whether DTSTART already falls in the requested year.
 		if year == rule.DTStart.Year() {
+			// Return the original value without rebuilding the date.
 			return rule.DTStart, nil
 		}
-		// Reconstruct the transition in the requested year. time.Date
-		// normalizes out-of-range values, so if the template day-of-month
-		// is invalid for the target year (e.g. Feb 29 in a non-leap year),
-		// Go rolls it forward into March. We detect that by checking the
-		// resulting month and return an error rather than silently using
-		// a wrong date.
+		// Rebuild the date in the requested year at the same wall time.
 		result := time.Date(year,
 			rule.DTStart.Month(),
 			rule.DTStart.Day(),
@@ -202,18 +171,21 @@ func transitionTime(rule TimezoneRule, year int) (time.Time, error) {
 			rule.DTStart.Second(),
 			rule.DTStart.Nanosecond(),
 			time.UTC)
+		// Detect normalization of February 29 into March in a non-leap year.
 		if result.Month() != rule.DTStart.Month() {
-			return time.Time{}, tserr.InvalidFormat(fmt.Sprintf(
-				"fixed transition %s does not exist in year %d (day %d of %s out of bounds)",
-				rule.DTStart.Format("2006-01-02"), year,
-				rule.DTStart.Day(), rule.DTStart.Month()))
+			// Reject the missing date rather than returning the normalized date.
+			return time.Time{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{
+				F: "fixed transition", Value: rule.DTStart.Format("2006-01-02"),
+				Detail: fmt.Sprintf("does not exist in year %d (day %d of %s out of bounds)", year, rule.DTStart.Day(), rule.DTStart.Month()),
+			})
 		}
+		// Return the transition in the requested year.
 		return result, nil
 	}
 	// Determine the month from the RRULE's ByMonth field.
 	month := time.Month(rule.RRule.ByMonth)
 	// If the RRULE's BYMONTH is missing (0), fall back to the month from DTSTART.
-	// This handles legacy or malformed rules where BYMONTH is absent.
+	// This preserves the library's legacy interpretation of an omitted BYMONTH.
 	if month == 0 {
 		month = rule.DTStart.Month()
 	}
@@ -223,141 +195,130 @@ func transitionTime(rule TimezoneRule, year int) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	// Construct the transition datetime using the time-of-day from DTStart.
+	// Preserve the complete wall-clock time, including any fractional second.
 	return time.Date(year, month, day,
-		rule.DTStart.Hour(), rule.DTStart.Minute(), rule.DTStart.Second(), 0, time.UTC), nil
+		rule.DTStart.Hour(), rule.DTStart.Minute(), rule.DTStart.Second(), rule.DTStart.Nanosecond(), time.UTC), nil
 }
 
-// nthWeekday returns the day-of-month for the Nth occurrence of a weekday
-// in the given month and year. The byDay string is in RRULE BYDAY format,
-// e.g., "2SU" (2nd Sunday), "-1SU" (last Sunday), "1FR" (1st Friday).
-// If the BYDAY value has no ordinal prefix (e.g., "SU"), it returns an error
-// because weekly recurrence is invalid within VTIMEZONE definitions.
+// nthWeekday returns the day of month in year and month described by byDay,
+// or an error if byDay does not identify a single occurrence in that month.
+// The ordinal counts from the start ("2SU") or the end ("-1SU") of the month.
 func nthWeekday(year int, month time.Month, byDay string) (int, error) {
+	// Reject a month that time.Date would normalize into another year.
+	if month < time.January || month > time.December {
+		// Report the out-of-range month number.
+		return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "BYMONTH", Value: strconv.Itoa(int(month)), Detail: "expected a month from 1 to 12"})
+	}
 	// Parse the ordinal and weekday abbreviation from the BYDAY value.
 	ordinal, wd, err := parseByDay(byDay)
 	// If there is an error parsing the BYDAY value, return zero and the error.
 	if err != nil {
+		// Preserve the parser's error detail.
 		return 0, err
 	}
+	// Reject a weekday with no usable ordinal.
+	if ordinal == 0 {
+		// A timezone rule must select a single occurrence in the month.
+		return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "BYDAY", Value: byDay, Detail: "expected a nonzero weekday ordinal inside VTIMEZONE"})
+	}
+	// Reject impossible ordinals before multiplying them by seven.
+	if ordinal < -5 || ordinal > 5 {
+		// A month contains at most five occurrences of any weekday.
+		return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "BYDAY", Value: byDay, Detail: "weekday ordinal must be between -5 and 5"})
+	}
 
-	// Positive ordinal: count forward from the start of the month.
+	// Find the last day of the requested month.
+	last := time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC)
+	// Record the month's length for the reverse count and the bounds check.
+	lastDay := last.Day()
+	// Hold the computed day of month until it can be checked.
+	var day int
+	// Count positive ordinals forward from the start of the month.
 	if ordinal > 0 {
-		// Get the first day of the month and its weekday.
+		// Anchor the count on the first day of the month.
 		first := time.Date(year, month, 1, 0, 0, 0, 0, time.UTC)
-		firstWeekday := first.Weekday()
-		// Calculate the offset from the 1st to the first occurrence of the target weekday.
-		offset := (int(wd) - int(firstWeekday) + 7) % 7
-		// Calculate the day-of-month for the Nth occurrence.
-		targetDay := 1 + offset + (ordinal-1)*7
-		// If the target day is outside the month, return an error.
-		if time.Date(year, month, targetDay, 0, 0, 0, 0, time.UTC).Month() != month {
-			return 0, tserr.InvalidFormat(fmt.Sprintf("occurrence %d of %s out of bounds for month %s", ordinal, byDay, month))
-		}
-		return targetDay, nil
+		// Find the first occurrence of wd.
+		offset := (int(wd) - int(first.Weekday()) + 7) % 7
+		// Advance by one week for each additional occurrence.
+		day = 1 + offset + (ordinal-1)*7
+	} else {
+		// Count negative ordinals backward from the end of the month.
+		offset := (int(last.Weekday()) - int(wd) + 7) % 7
+		// Move back by one week for each additional occurrence.
+		day = lastDay - offset + (ordinal+1)*7
 	}
-	// Negative ordinal: count backward from the end of the month.
-	if ordinal < 0 {
-		// Get the last day of the month and its weekday.
-		last := time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC)
-		lastDay := last.Day()
-		lastWeekday := last.Weekday()
-		// Calculate the offset from the last day back to the last occurrence of the target weekday.
-		backOffset := (int(lastWeekday) - int(wd) + 7) % 7
-		lastOccurrence := lastDay - backOffset
-		// Move back by (|ordinal| - 1) weeks. Since ordinal is negative, (ordinal+1)*7
-		// gives the correct offset (e.g., -1 → 0 weeks back, -2 → -7 days back).
-		targetDay := lastOccurrence + (ordinal+1)*7
-		// --- Bounds checks (symmetric with the positive branch) ---
-		// The positive branch validates via time.Date(...).Month() != month,
-		// which catches both underflow (day < 1) and overflow (day > lastDay).
-		// Although the arithmetic makes overflow
-		// impossible in practice (a negative ordinal only moves backward
-		// from lastOccurrence, so targetDay <= lastOccurrence <= lastDay),
-		// we add an explicit upper-bound assertion for symmetry and to
-		// guard against future changes to the offset formula.
-		//
-		// Lower bound: the day must not fall before the 1st of the month.
-		if targetDay < 1 {
-			return 0, tserr.InvalidFormat(fmt.Sprintf("negative occurrence %d of %s out of bounds for month %s", ordinal, byDay, month))
-		}
-		// Upper bound: the day must not fall after the last day of the month.
-		// This is the symmetric counterpart to the positive branch's
-		// time.Date(...).Month() != month check.
-		if targetDay > lastDay {
-			return 0, tserr.InvalidFormat(fmt.Sprintf("negative occurrence %d of %s out of bounds for month %s (day %d > %d)", ordinal, byDay, month, targetDay, lastDay))
-		}
-		return targetDay, nil
+	// Reject an occurrence that would fall outside the requested month.
+	if day < 1 || day > lastDay {
+		// Report the nonexistent occurrence without normalizing it.
+		return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "BYDAY", Value: byDay, Detail: fmt.Sprintf("occurrence %d out of bounds for %s %d", ordinal, month, year)})
 	}
-	// If ordinal is 0, no modifier was provided (e.g., "SU").
-	// This means "every Sunday", which is invalid/unsupported inside a VTIMEZONE block.
-	return 0, tserr.InvalidFormat(fmt.Sprintf("unsupported weekday rule without ordinal prefix inside VTIMEZONE: %s", byDay))
+	// Return the valid day of month.
+	return day, nil
 }
 
-// parseByDay parses an RRULE BYDAY value like "2SU" or "-1SU" into
-// an ordinal (positive or negative) and a time.Weekday.
-// If no ordinal is present (e.g., "SU"), it returns 0 for the ordinal,
-// which will be rejected as an error by the caller inside VTIMEZONE context.
-//
-// Error convention: on any error, both the ordinal and weekday are returned
-// as their zero values (0 and time.Sunday respectively). Callers MUST check
-// err first and disregard the returned values when err != nil; the zero
-// values are placeholders, not meaningful results.
+// parseByDay returns the ordinal and weekday in byDay, or an error for an
+// unrecognized weekday or a malformed ordinal prefix. A bare weekday returns
+// ordinal zero. On error the ordinal is zero and the weekday is meaningful
+// only if its abbreviation parsed successfully.
 func parseByDay(byDay string) (int, time.Weekday, error) {
-    // Safeguard against out-of-bounds access: Check whether the string is long enough.
-    // Since a day of the week always consists of at least 2 characters (e.g., "SU"),
-    // anything shorter than that is definitely invalid.
-    if len(byDay) < 2 {
-        return 0, 0, tserr.InvalidFormat(fmt.Sprintf("invalid BYDAY value: %s", byDay))
-    }
-    // The last two characters are always the weekday abbreviation.
-    wa := byDay[len(byDay)-2:]
-    // Parse the weekday abbreviation.
-    wd, err := parseWeekday(wa)
-    // If there is an error parsing the weekday, return zero values and the error.
-    if err != nil {
-        return 0, 0, err
-    }
-    // If the BYDAY value is only two characters, there is no ordinal prefix.
-    if len(byDay) == 2 {
-        return 0, wd, nil
-    }
-    // Extract the ordinal prefix (e.g., "2" from "2SU", "-1" from "-1SU").
-    op := byDay[:len(byDay)-2]
-    // Parse the ordinal prefix (e.g., "2" from "2SU", "-1" from "-1SU").
-    ordinal, err := strconv.Atoi(op)
-    // If there is an error parsing the ordinal, return zero for the ordinal,
-    // the successfully-parsed weekday, and the error. The weekday is valid
-    // here (it parsed above), so returning it is accurate; only the ordinal
-    // failed. This lets a hypothetical caller that only needs the weekday
-    // recover it, while callers needing the ordinal must check err.
-    if err != nil {
-        return 0, wd, tserr.InvalidFormat(fmt.Sprintf("invalid ordinal prefix: %s in BYDAY %s", op, byDay))
-    }
-    // Return the parsed ordinal and weekday.
-    return ordinal, wd, nil
+	// Require at least two bytes for the weekday abbreviation.
+	if len(byDay) < 2 {
+		// Reject the short input before slicing it.
+		return 0, 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "BYDAY", Value: byDay, Detail: "missing two-letter weekday"})
+	}
+	// Parse the weekday abbreviation.
+	wd, err := parseWeekday(byDay[len(byDay)-2:])
+	// Stop if the abbreviation is not recognized.
+	if err != nil {
+		// Return zero values with the weekday error.
+		return 0, 0, err
+	}
+	// A bare weekday has no ordinal to parse.
+	if len(byDay) == 2 {
+		// Return zero for the omitted ordinal.
+		return 0, wd, nil
+	}
+	// Take everything before the weekday as the ordinal prefix.
+	prefix := byDay[:len(byDay)-2]
+	// Parse the signed ordinal.
+	ordinal, err := strconv.Atoi(prefix)
+	// Reject malformed or out-of-range integers.
+	if err != nil {
+		// Preserve the parsed weekday even though the ordinal is unavailable.
+		return 0, wd, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "BYDAY", Value: byDay, Detail: fmt.Sprintf("invalid ordinal prefix: %s", prefix)})
+	}
+	// Return the parsed ordinal and weekday.
+	return ordinal, wd, nil
 }
 
-// parseWeekday parses a string representing a weekday and returns the corresponding time.Weekday.
-// It returns an error if the weekday is not recognized.
+// parseWeekday returns the weekday encoded by the case-insensitive two-letter
+// abbreviation s, or an error if s is not recognized.
 func parseWeekday(s string) (time.Weekday, error) {
 	// Switch on the weekday string to determine the corresponding time.Weekday.
 	switch strings.ToUpper(s) {
 	case "SU":
+		// Resolve Sunday.
 		return time.Sunday, nil
 	case "MO":
+		// Resolve Monday.
 		return time.Monday, nil
 	case "TU":
+		// Resolve Tuesday.
 		return time.Tuesday, nil
 	case "WE":
+		// Resolve Wednesday.
 		return time.Wednesday, nil
 	case "TH":
+		// Resolve Thursday.
 		return time.Thursday, nil
 	case "FR":
+		// Resolve Friday.
 		return time.Friday, nil
 	case "SA":
+		// Resolve Saturday.
 		return time.Saturday, nil
-	default: // If the weekday is not recognized, return an error.
-		return -1, tserr.InvalidFormat(fmt.Sprintf("invalid weekday: %s", s))
+	default:
+		// Reject unknown abbreviations.
+		return -1, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "weekday", Value: s, Detail: "unrecognized weekday code"})
 	}
 }
