@@ -1,25 +1,28 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tsicsparser_test
 
-// Import necessary packages for testing and ICS parsing.
+// Import packages for building calendar inputs and checking conversion results.
 import (
-	"testing" // For writing test cases.
-	"time"    // For time operations.
+	"strconv" // Import strconv to build ordinals at the platform's integer limit.
+	"strings" // Import strings to build in-memory calendar input.
+	"testing" // Import testing to register tests and report failures.
+	"time"    // Import time to build and compare test dates.
 
-	"github.com/thorsphere/tserr"       // For error handling.
-	"github.com/thorsphere/tsicsparser" // For testing the tsicsparser package.
+	"github.com/thorsphere/tserr"       // Import tserr to report assertion failures.
+	"github.com/thorsphere/tsicsparser" // Import tsicsparser to exercise conversion and parsing.
 )
 
-// TestParseWeekday tests the ParseWeekday function.
-// It checks if the function correctly parses the weekday from a string.
-// It fails if the function returns an error.
+// TestParseWeekday checks that two-letter weekday codes are case insensitive.
 func TestParseWeekday(t *testing.T) {
 	// Define a test case for each weekday.
 	tests := []struct {
-		input string
-		want  time.Weekday
+		input string       // The weekday abbreviation to parse.
+		want  time.Weekday // The weekday represented by input.
 	}{
 		{"SU", time.Sunday},
 		{"MO", time.Monday},
@@ -27,7 +30,7 @@ func TestParseWeekday(t *testing.T) {
 		{"WE", time.Wednesday},
 		{"TH", time.Thursday},
 		{"FR", time.Friday},
-		{"SA", time.Saturday},
+		{"sa", time.Saturday},
 	}
 	// Loop through the tests and check if the weekday matches the expected weekday.
 	for _, tt := range tests {
@@ -35,43 +38,43 @@ func TestParseWeekday(t *testing.T) {
 		wd, err := tsicsparser.ParseWeekday(tt.input)
 		// Check if there is an error parsing the weekday.
 		if err != nil {
-			t.Errorf("ParseWeekday(%s) error: %v", tt.input, err)
+			// Stop before comparing a failed parse.
+			t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "ParseWeekday(" + tt.input + ")", Err: err}))
 		}
 		// Check if the weekday matches the expected weekday.
 		if wd != tt.want {
+			// Report the weekday mismatch.
 			t.Error(tserr.EqualInt(&tserr.EqualIntArgs{Var: "weekday", Want: int64(tt.want), Actual: int64(wd)}))
 		}
 	}
 }
 
-// TestParseWeekdayErr tests the ParseWeekday function.
-// It checks if the function returns an error for an invalid weekday. it fails if the function returns nil.
+// TestParseWeekdayErr checks that an unrecognized weekday is rejected.
 func TestParseWeekdayErr(t *testing.T) {
 	// Check if the function returns an error for an invalid weekday.
 	_, err := tsicsparser.ParseWeekday("invalid")
 	// Check if the error is not nil.
 	if err == nil {
+		// Report the invalid abbreviation that was accepted.
 		t.Error(tserr.NilFailed("ParseWeekday"))
 	}
 }
 
-// TestParseByDay tests the ParseByDay function.
-// It checks if the function correctly parses the ordinal and weekday from a string.
-// It fails if the function returns an error.
+// TestParseByDay checks signed ordinals, case-insensitive weekdays, and missing ordinals.
 func TestParseByDay(t *testing.T) {
 	// Define a test case for each weekday.
 	tests := []struct {
-		input string
-		or    int
-		wd    time.Weekday
+		input string       // The BYDAY value to parse.
+		or    int          // The expected ordinal, or zero if absent.
+		wd    time.Weekday // The expected weekday.
 	}{
 		{"-1MO", -1, time.Monday},
 		{"1TU", 1, time.Tuesday},
 		{"-2WE", -2, time.Wednesday},
 		{"2TH", 2, time.Thursday},
 		{"-3FR", -3, time.Friday},
-		{"3SA", 3, time.Saturday},
-		{"SU", 0, time.Sunday},
+		{"+3sa", 3, time.Saturday},
+		{"MO", 0, time.Monday},
 	}
 	// Loop through the tests and check if the ordinal and weekday match the expected values.
 	for _, tt := range tests {
@@ -79,25 +82,27 @@ func TestParseByDay(t *testing.T) {
 		ordinal, weekday, err := tsicsparser.ParseByDay(tt.input)
 		// Check if there is an error parsing the weekday.
 		if err != nil {
-			t.Error(tserr.NilExpected("parseByDay"))
+			// Stop before comparing a failed parse.
+			t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "ParseByDay(" + tt.input + ")", Err: err}))
 		}
 		// Check if the ordinal matches the expected ordinal.
 		if ordinal != tt.or {
+			// Report the ordinal mismatch.
 			t.Error(tserr.EqualInt(&tserr.EqualIntArgs{Var: "ordinal", Want: int64(tt.or), Actual: int64(ordinal)}))
 		}
 		// Check if the weekday matches the expected weekday.
 		if weekday != tt.wd {
+			// Report the weekday mismatch.
 			t.Error(tserr.EqualInt(&tserr.EqualIntArgs{Var: "weekday", Want: int64(tt.wd), Actual: int64(weekday)}))
 		}
 	}
 }
 
-// TestParseByDayErr tests the ParseByDay function.
-// It checks if the function returns an error for an invalid weekday. it fails if the function returns nil.
+// TestParseByDayErr checks that malformed ordinal or weekday strings are rejected.
 func TestParseByDayErr(t *testing.T) {
 	// Define a test case for each invalid weekday.
 	tests := []struct {
-		input string
+		input string // The malformed BYDAY value to reject.
 	}{
 		{"-1INVALID"},
 		{"1IN"},
@@ -110,57 +115,67 @@ func TestParseByDayErr(t *testing.T) {
 		_, _, err := tsicsparser.ParseByDay(tt.input)
 		// Check if there is an error parsing the weekday.
 		if err == nil {
-			t.Error(tserr.NilFailed("parseByDay"))
+			// Identify the malformed pattern that was accepted.
+			t.Error(tserr.NilFailed("ParseByDay(" + tt.input + ")"))
 		}
 	}
 }
 
-// TestNthWeekday tests the NthWeekday function.
-// It checks if the function correctly parses the ordinal and weekday from a string.
-// It fails if the function returns an error.
+// TestNthWeekday checks ordinal weekdays from both ends of the month.
 func TestNthWeekday(t *testing.T) {
 	// Define a test case for each weekday.
 	tests := []struct {
-		year  int
-		month time.Month
-		byDay string
-		want  int
+		year  int        // The requested calendar year.
+		month time.Month // The requested calendar month.
+		byDay string     // The ordinal weekday pattern to resolve.
+		want  int        // The expected day of month.
 	}{
 		{1984, time.June, "2SU", 10},
 		{1984, time.June, "-2SU", 17},
+		{2024, time.February, "5TH", 29},
+		{2024, time.February, "-5TH", 1},
+		{2024, time.December, "-1TU", 31},
 	}
 	// Loop through the tests and check if the weekday matches the expected weekday.
 	for _, tt := range tests {
-		// Parse the weekday from the input string.
-		wd, err := tsicsparser.NthWeekday(tt.year, tt.month, tt.byDay)
+		// Resolve the requested ordinal weekday.
+		day, err := tsicsparser.NthWeekday(tt.year, tt.month, tt.byDay)
 		// Check if there is an error parsing the weekday.
 		if err != nil {
-			t.Fatal(tserr.Op(&tserr.OpArgs{Op: "nthWeekday", Err: err}))
+			// Stop before comparing a failed calculation.
+			t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "NthWeekday(" + tt.byDay + ")", Err: err}))
 		}
-		// Check if the weekday matches the expected weekday.
-		// If the correct weekday is not recognized, it returns an error.
-		if wd != tt.want {
-			t.Error(tserr.EqualInt(&tserr.EqualIntArgs{Var: "weekday", Actual: int64(wd), Want: int64(tt.want)}))
+		// Compare the resolved day of month.
+		if day != tt.want {
+			// Identify the pattern and date that resolved incorrectly.
+			t.Errorf("NthWeekday(%d, %s, %q) = %d, want %d", tt.year, tt.month, tt.byDay, day, tt.want)
 		}
 	}
 }
 
-// TestNthWeekdayErr tests the NthWeekday function.
-// It checks if the function returns an error for an invalid weekday.
-// It fails if the function returns nil.
+// TestNthWeekdayErr checks that impossible dates and ordinals are rejected.
 func TestNthWeekdayErr(t *testing.T) {
+	// Build an ordinal whose unchecked week multiplication wraps to a small number.
+	wrappedOrdinal := strconv.Itoa(int(^uint(0)/7) + 2)
 	// Define a test case for each invalid weekday.
 	tests := []struct {
-		year  int
-		month time.Month
-		byDay string
+		year  int        // The requested calendar year.
+		month time.Month // The requested month, which may be invalid.
+		byDay string     // The weekday pattern to reject.
 	}{
 		{1984, time.June, "-1INVALID"},
 		{1984, time.June, "1IN"},
 		{1984, time.June, "iMO"},
 		{1984, time.June, "MO"},
+		{1984, time.June, "0MO"},
 		{1984, time.June, "5MO"},
 		{1984, time.June, "-5MO"},
+		{1984, time.June, "6MO"},
+		{1984, time.June, "-6MO"},
+		{1984, time.June, wrappedOrdinal + "MO"},
+		{1984, time.June, "-" + wrappedOrdinal + "MO"},
+		{1984, 0, "1MO"},
+		{1984, 13, "-1MO"},
 	}
 	// Loop through the tests and check if the function returns an error.
 	for _, tt := range tests {
@@ -168,24 +183,23 @@ func TestNthWeekdayErr(t *testing.T) {
 		_, err := tsicsparser.NthWeekday(tt.year, tt.month, tt.byDay)
 		// Check if there is an error parsing the weekday.
 		if err == nil {
-			t.Error(tserr.NilFailed("nthWeekday"))
+			// Identify the invalid month or weekday pattern that was accepted.
+			t.Error(tserr.NilFailed("NthWeekday(" + strconv.Itoa(int(tt.month)) + ", " + tt.byDay + ")"))
 		}
 	}
 }
 
-// TestTransitionTime tests the TransitionTime function.
-// It checks that the function correctly computes the local datetime when
-// a timezone rule takes effect, using either the rule's RRULE (recurring)
-// or the rule's DTSTART (fixed). It fails if the function returns an error
-// or if the computed transition time doesn't match the expected value.
+// TestTransitionTime checks transition dates and time-of-day precision for fixed and yearly rules.
 func TestTransitionTime(t *testing.T) {
+	// Use a distinct location and fractional time to test verbatim DTSTART returns.
+	fixedStart := time.Date(2007, time.March, 11, 2, 0, 0, 500_000_000, time.FixedZone("test offset", 3600))
 	// Define a set of test cases covering both recurring (RRULE-based) and
 	// fixed (DTSTART-only) timezone transitions.
 	tests := []struct {
-		name string
-		rule tsicsparser.TimezoneRule
-		year int
-		want time.Time
+		name string                   // The behavior under test.
+		rule tsicsparser.TimezoneRule // The observance to evaluate.
+		year int                      // The year in which to resolve the transition.
+		want time.Time                // The expected wall-clock transition.
 	}{
 		{
 			// US Eastern: daylight saving begins on the 2nd Sunday of March at 02:00.
@@ -269,15 +283,14 @@ func TestTransitionTime(t *testing.T) {
 			want: time.Date(2024, time.October, 27, 3, 0, 0, 0, time.UTC),
 		},
 		{
-			// Fixed transition: no RRULE, the rule returns DTSTART as-is.
-			// This is the legacy fallback for timezones that pre-date RRULE usage.
+			// A rule without RRULE uses the DTSTART month and day in the requested year.
 			name: "fixed transition without RRule",
 			rule: tsicsparser.TimezoneRule{
 				Type:    tsicsparser.Standard,
-				DTStart: time.Date(2007, time.March, 11, 2, 0, 0, 0, time.UTC),
+				DTStart: fixedStart,
 			},
 			year: 2024,
-			want: time.Date(2024, time.March, 11, 2, 0, 0, 0, time.UTC),
+			want: time.Date(2024, time.March, 11, 2, 0, 0, 500_000_000, time.UTC),
 		},
 		{
 			// Fast path: a fixed (non-recurring) rule where the requested year
@@ -287,18 +300,17 @@ func TestTransitionTime(t *testing.T) {
 			name: "fixed transition fast path when year matches DTStart year",
 			rule: tsicsparser.TimezoneRule{
 				Type:    tsicsparser.Standard,
-				DTStart: time.Date(2007, time.March, 11, 2, 0, 0, 0, time.UTC),
+				DTStart: fixedStart,
 			},
 			year: 2007,
-			want: time.Date(2007, time.March, 11, 2, 0, 0, 0, time.UTC),
+			want: fixedStart,
 		},
 		{
-			// Time-of-day preservation: only the date should change between years;
-			// the hour/minute/second come from DTSTART.
+			// Only the date should change; the full time of day comes from DTSTART.
 			name: "time of day preserved from DTSTART",
 			rule: tsicsparser.TimezoneRule{
 				Type:    tsicsparser.Daylight,
-				DTStart: time.Date(0, time.March, 25, 1, 30, 45, 0, time.UTC),
+				DTStart: time.Date(0, time.March, 25, 1, 30, 45, 123_000_000, time.UTC),
 				RRule: &tsicsparser.RRule{
 					Freq:    "YEARLY",
 					ByMonth: int(time.March),
@@ -306,85 +318,88 @@ func TestTransitionTime(t *testing.T) {
 				},
 			},
 			year: 2030,
-			want: time.Date(2030, time.March, 24, 1, 30, 45, 0, time.UTC),
+			want: time.Date(2030, time.March, 24, 1, 30, 45, 123_000_000, time.UTC),
 		},
 	}
 	// Run each test case as a subtest for clearer failure attribution.
 	for _, tt := range tests {
+		// Run this transition case independently.
 		t.Run(tt.name, func(t *testing.T) {
 			// Compute the transition time for the given rule and year.
 			got, err := tsicsparser.TransitionTime(tt.rule, tt.year)
 			// Fail immediately if an unexpected error is returned.
 			if err != nil {
-				t.Fatal(tserr.Op(&tserr.OpArgs{Op: "transitionTime", Err: err}))
+				// Report why the transition failed to resolve.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "transitionTime", Err: err}))
 			}
-			// Check that the computed transition time matches the expected value.
-			if !got.Equal(tt.want) {
-				t.Errorf("transitionTime(year=%d) = %s, want %s",
-					tt.year, got.Format(time.RFC3339), tt.want.Format(time.RFC3339))
+			// Compare the exact time, including its location and fractional second.
+			if got != tt.want {
+				// Report both values with full precision and location names.
+				t.Errorf("transitionTime(year=%d) = %s (%s), want %s (%s)",
+					tt.year, got.Format(time.RFC3339Nano), got.Location(), tt.want.Format(time.RFC3339Nano), tt.want.Location())
 			}
 		})
 	}
 }
 
-// TestTransitionTimeErr tests the transitionTime function.
-// It checks that the function returns an error for a fixed (non-recurring)
-// rule whose DTSTART day-of-month does not exist in the requested year —
-// specifically Feb 29 in a non-leap year, which time.Date normalizes
-// forward into March, triggering the month-mismatch error branch.
-// It fails if the function returns nil.
+// TestTransitionTimeErr checks that transitions without a date in the target year are rejected.
 func TestTransitionTimeErr(t *testing.T) {
-    // Define a set of test cases that should all return an error.
-    tests := []struct {
-        name string
-        rule tsicsparser.TimezoneRule
-        year int
-    }{
-        {
-            // Fixed transition on Feb 29 requested for a non-leap year (2025).
-            // time.Date(2025, Feb, 29, ...) normalizes to Mar 1, so the
-            // resulting month (March) != DTStart's month (February) and
-            // transitionTime returns an InvalidFormat error.
-            name: "fixed transition Feb 29 in non-leap year",
-            rule: tsicsparser.TimezoneRule{
-                Type:    tsicsparser.Standard,
-                DTStart: time.Date(2004, time.February, 29, 2, 0, 0, 0, time.UTC),
-            },
-            year: 2025,
-        },
-    }
-    // Loop through the tests and verify that each one returns an error.
-    for _, tt := range tests {
-        t.Run(tt.name, func(t *testing.T) {
-            // Compute the transition time for the given rule and year.
-            _, err := tsicsparser.TransitionTime(tt.rule, tt.year)
-            // Verify that an error is returned for the invalid input.
-            if err == nil {
-                t.Error(tserr.NilFailed("transitionTime"))
-            }
-        })
-    }
+	// Define a set of test cases that should all return an error.
+	tests := []struct {
+		name string                   // The invalid transition case.
+		rule tsicsparser.TimezoneRule // The observance to evaluate.
+		year int                      // The year that has no matching date.
+	}{
+		{
+			// Fixed transition on Feb 29 requested for a non-leap year (2025).
+			// time.Date(2025, Feb, 29, ...) normalizes to Mar 1, so the
+			// resulting month (March) != DTStart's month (February) and
+			// transitionTime returns an InvalidFormat error.
+			name: "fixed transition Feb 29 in non-leap year",
+			rule: tsicsparser.TimezoneRule{
+				Type:    tsicsparser.Standard,
+				DTStart: time.Date(2004, time.February, 29, 2, 0, 0, 0, time.UTC),
+			},
+			year: 2025,
+		},
+		{
+			name: "recurring fifth Thursday in a non-leap February",
+			rule: tsicsparser.TimezoneRule{
+				Type:    tsicsparser.Daylight,
+				DTStart: time.Date(2024, time.February, 29, 2, 0, 0, 0, time.UTC),
+				RRule:   &tsicsparser.RRule{Freq: "YEARLY", ByMonth: int(time.February), ByDay: "5TH"},
+			},
+			year: 2025,
+		},
+	}
+	// Loop through the tests and verify that each one returns an error.
+	for _, tt := range tests {
+		// Run this invalid transition case independently.
+		t.Run(tt.name, func(t *testing.T) {
+			// Compute the transition time for the given rule and year.
+			_, err := tsicsparser.TransitionTime(tt.rule, tt.year)
+			// Verify that an error is returned for the invalid input.
+			if err == nil {
+				// Report the missing transition that was accepted.
+				t.Error(tserr.NilFailed("transitionTime"))
+			}
+		})
+	}
 }
 
-// TestConvertToUTC tests the ConvertToUTC function across all of its
-// branches: Northern Hemisphere DST, Southern Hemisphere DST, single-rule
-// timezones (standard-only and daylight-only), empty TZID, TZID mismatch,
-// and the no-rules / no-daylight-no-standard error paths. It fails if the
-// function returns an unexpected error or returns a time that doesn't
-// match the expected UTC value.
+// TestConvertToUTC checks seasonal offsets, transition boundaries, and fixed offsets.
 func TestConvertToUTC(t *testing.T) {
 	// Define a set of test cases covering the full matrix of convertToUTC behavior.
 	tests := []struct {
-		name      string
-		localTime time.Time
-		tzid      string
-		tz        tsicsparser.Timezone
-		want      time.Time
+		name      string               // The offset selection case.
+		localTime time.Time            // The local time stored as UTC wall-clock fields.
+		tzid      string               // The timezone identifier referenced by the event.
+		tz        tsicsparser.Timezone // The timezone whose rules determine the offset.
+		want      time.Time            // The expected UTC instant.
 	}{
 		{
-			// Northern Hemisphere: March 9 2025 is after the 2nd-Sunday-of-March
-			// transition (Mar 9 at 02:00 local) but before the 1st-Sunday-of-November
-			// transition (Nov 2 at 02:00 local). Daylight (UTC-4) is in effect.
+			// Northern Hemisphere: June 15 is between the March and November
+			// transitions, so daylight time (UTC-4) is in effect.
 			// 12:00 local → 16:00 UTC.
 			name:      "northern hemisphere summer daylight",
 			localTime: time.Date(2025, time.June, 15, 12, 0, 0, 0, time.UTC),
@@ -520,9 +535,8 @@ func TestConvertToUTC(t *testing.T) {
 			want: time.Date(2025, time.November, 2, 7, 0, 0, 0, time.UTC),
 		},
 		{
-			// Northern Hemisphere: on Mar 9 2025 at 02:00 local — at the 02:00 transition.
-			// Daylight (UTC-4) is now in effect. 02:00 local → 06:00 UTC.
-			name:      "northern hemisphere at spring transition",
+			// The spring-forward gap starts at 02:00, so use the old UTC-5 offset.
+			name:      "northern hemisphere at start of spring gap",
 			localTime: time.Date(2025, time.March, 9, 2, 0, 0, 0, time.UTC),
 			tzid:      "US-Eastern",
 			tz: tsicsparser.Timezone{
@@ -544,7 +558,7 @@ func TestConvertToUTC(t *testing.T) {
 					},
 				},
 			},
-			want: time.Date(2025, time.March, 9, 6, 0, 0, 0, time.UTC),
+			want: time.Date(2025, time.March, 9, 7, 0, 0, 0, time.UTC),
 		},
 		{
 			// Southern Hemisphere: Sydney. Daylight starts in October, standard in April.
@@ -602,10 +616,10 @@ func TestConvertToUTC(t *testing.T) {
 			want: time.Date(2025, time.July, 15, 2, 0, 0, 0, time.UTC),
 		},
 		{
-			// Southern Hemisphere: October 6 2025 — at the October transition to spring.
-			// Daylight (UTC+11) is in effect. 2:00 local → 15:00 UTC.
-			name:      "southern hemisphere at spring transition",
-			localTime: time.Date(2025, time.October, 6, 2, 0, 0, 0, time.UTC),
+			// Southern Hemisphere: October 5 2025 is the first Sunday in October.
+			// The gap starts at 02:00, so use the old UTC+10 offset.
+			name:      "southern hemisphere at start of spring gap",
+			localTime: time.Date(2025, time.October, 5, 2, 0, 0, 0, time.UTC),
 			tzid:      "Australia/Sydney",
 			tz: tsicsparser.Timezone{
 				TZID: "Australia/Sydney",
@@ -626,7 +640,7 @@ func TestConvertToUTC(t *testing.T) {
 					},
 				},
 			},
-			want: time.Date(2025, time.October, 5, 15, 0, 0, 0, time.UTC),
+			want: time.Date(2025, time.October, 4, 16, 0, 0, 0, time.UTC),
 		},
 		{
 			// Southern Hemisphere: April 6 2025 — at the April standard transition (SH fall back).
@@ -693,7 +707,7 @@ func TestConvertToUTC(t *testing.T) {
 			want: time.Date(2025, time.June, 15, 6, 30, 0, 0, time.UTC),
 		},
 		{
-			// Edge case: negative TZOffsetTo. Timezone is east of UTC.
+			// A positive TZOffsetTo places this timezone east of UTC.
 			// Berlin standard is UTC+1, so 12:00 local → 11:00 UTC.
 			name:      "positive offset standard-only Europe/Berlin winter",
 			localTime: time.Date(2025, time.January, 15, 12, 0, 0, 0, time.UTC),
@@ -711,10 +725,8 @@ func TestConvertToUTC(t *testing.T) {
 			want: time.Date(2025, time.January, 15, 11, 0, 0, 0, time.UTC),
 		},
 		{
-			// Northern Hemisphere: after the spring-forward boundary at 02:30 local.
-			// Per the convertToUTC logic, after the transition time, the new
-			// (daylight) offset is in effect. 02:30 local → 06:30 UTC (UTC-4).
-			name:      "northern hemisphere after the spring-forward boundary at 02:30 local",
+			// 02:30 is inside the spring-forward gap and uses the old UTC-5 offset.
+			name:      "northern hemisphere inside spring gap",
 			localTime: time.Date(2025, time.March, 9, 2, 30, 0, 0, time.UTC),
 			tzid:      "US-Eastern",
 			tz: tsicsparser.Timezone{
@@ -736,35 +748,110 @@ func TestConvertToUTC(t *testing.T) {
 					},
 				},
 			},
+			want: time.Date(2025, time.March, 9, 7, 30, 0, 0, time.UTC),
+		},
+		{
+			// The last rule of each type wins, and daylight wins when the dates coincide.
+			name:      "coincident transitions use the last daylight rule",
+			localTime: time.Date(2025, time.March, 9, 2, 30, 0, 0, time.UTC),
+			tzid:      "Coincident",
+			tz: tsicsparser.Timezone{
+				TZID: "Coincident",
+				Rules: []tsicsparser.TimezoneRule{
+					{Type: tsicsparser.Standard, TZOffsetTo: -6 * 3600},
+					{Type: tsicsparser.Daylight, TZOffsetTo: -5 * 3600},
+					{
+						Type:         tsicsparser.Standard,
+						TZOffsetFrom: -4 * 3600,
+						TZOffsetTo:   -5 * 3600,
+						DTStart:      time.Date(2025, time.March, 9, 2, 0, 0, 0, time.UTC),
+					},
+					{
+						Type:         tsicsparser.Daylight,
+						TZOffsetFrom: -5 * 3600,
+						TZOffsetTo:   -4 * 3600,
+						DTStart:      time.Date(2025, time.March, 9, 2, 0, 0, 0, time.UTC),
+					},
+				},
+			},
 			want: time.Date(2025, time.March, 9, 6, 30, 0, 0, time.UTC),
 		},
 	}
 	// Run each test case as a subtest for clearer failure attribution.
 	for _, tt := range tests {
+		// Run this conversion case independently.
 		t.Run(tt.name, func(t *testing.T) {
 			// Convert the local time to UTC using the given timezone.
 			got, err := tsicsparser.ConvertToUTC(tt.localTime, tt.tzid, tt.tz)
 			// Fail immediately if an unexpected error is returned.
 			if err != nil {
-				t.Fatal(tserr.Op(&tserr.OpArgs{Op: "convertToUTC", Err: err}))
+				// Report the failed conversion.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "convertToUTC", Err: err}))
 			}
-			// Check that the converted time matches the expected UTC value.
-			if !got.Equal(tt.want) {
-				t.Errorf("convertToUTC(%s, %s) = %s, want %s",
-					tt.localTime.Format(time.RFC3339),
-					tt.tzid,
-					got.Format(time.RFC3339),
-					tt.want.Format(time.RFC3339))
+			// Check the instant and require the returned location to be UTC.
+			if got != tt.want {
+				// Report the exact times, including their locations if they differ.
+				t.Errorf("convertToUTC(%v, %q) = %v, want %v", tt.localTime, tt.tzid, got, tt.want)
 			}
 		})
 	}
 }
 
-// TestConvertToUTCErr tests the ConvertToUTC function.
-// It checks that the function returns an error for invalid inputs:
-// empty TZID, TZID mismatch, timezones with no rules, timezones with
-// neither daylight nor standard rules, and rules whose RRULE contains
-// an invalid BYDAY. It fails if the function returns nil for any case.
+// TestConvertToUTCNonHourGap checks a 30-minute advance into the next local year.
+func TestConvertToUTCNonHourGap(t *testing.T) {
+	// Put the forward jump in STANDARD to ensure the offset change, not the observance type, controls the gap.
+	tz := tsicsparser.Timezone{
+		TZID: "HalfHour",
+		Rules: []tsicsparser.TimezoneRule{
+			{
+				Type:         tsicsparser.Standard,
+				TZOffsetFrom: 10*3600 + 30*60,
+				TZOffsetTo:   11 * 3600,
+				DTStart:      time.Date(2025, time.December, 31, 23, 45, 0, 0, time.UTC),
+				RRule:        &tsicsparser.RRule{Freq: "YEARLY", ByMonth: int(time.December), ByDay: "5WE"},
+			},
+			{
+				Type:         tsicsparser.Daylight,
+				TZOffsetFrom: 11 * 3600,
+				TZOffsetTo:   10*3600 + 30*60,
+				DTStart:      time.Date(2025, time.June, 1, 2, 0, 0, 0, time.UTC),
+				RRule:        &tsicsparser.RRule{Freq: "YEARLY", ByMonth: int(time.June), ByDay: "1SU"},
+			},
+		},
+	}
+	// Check the wall-clock gap [December 31 23:45, January 1 00:15).
+	tests := []struct {
+		name  string    // The local time's relation to the gap.
+		local time.Time // The input wall time, stored in UTC.
+		want  time.Time // The expected UTC instant.
+	}{
+		{"before gap", time.Date(2025, time.December, 31, 23, 44, 59, 0, time.UTC), time.Date(2025, time.December, 31, 13, 14, 59, 0, time.UTC)},
+		{"gap start", time.Date(2025, time.December, 31, 23, 45, 0, 0, time.UTC), time.Date(2025, time.December, 31, 13, 15, 0, 0, time.UTC)},
+		{"inside gap in next year", time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC), time.Date(2025, time.December, 31, 13, 30, 0, 0, time.UTC)},
+		{"gap end in next year", time.Date(2026, time.January, 1, 0, 15, 0, 0, time.UTC), time.Date(2025, time.December, 31, 13, 15, 0, 0, time.UTC)},
+		{"previous year without an occurrence", time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, time.December, 31, 13, 0, 0, 0, time.UTC)},
+	}
+	// Exercise each boundary independently.
+	for _, tt := range tests {
+		// Run the conversion for this wall time.
+		t.Run(tt.name, func(t *testing.T) {
+			// Convert the supplied local time using the paired observances.
+			got, err := tsicsparser.ConvertToUTC(tt.local, tz.TZID, tz)
+			// Stop if the conversion failed.
+			if err != nil {
+				// Report why the conversion failed.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "convertToUTC", Err: err}))
+			}
+			// Check that the offset follows the exact 30-minute gap.
+			if got != tt.want {
+				// Report the incorrect UTC instant.
+				t.Errorf("convertToUTC(%v) = %v, want %v", tt.local, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestConvertToUTCErr checks rejection of invalid identifiers, offsets, and observances.
 func TestConvertToUTCErr(t *testing.T) {
 	// Define a reusable "valid" US-Eastern ruleset for the BYDAY-error case.
 	validRules := []tsicsparser.TimezoneRule{
@@ -819,10 +906,10 @@ func TestConvertToUTCErr(t *testing.T) {
 
 	// Define a set of test cases that should all return an error.
 	tests := []struct {
-		name      string
-		localTime time.Time
-		tzid      string
-		tz        tsicsparser.Timezone
+		name      string               // The invalid conversion case.
+		localTime time.Time            // The local event time to convert.
+		tzid      string               // The requested, possibly invalid timezone identifier.
+		tz        tsicsparser.Timezone // The timezone definition to evaluate.
 	}{
 		{
 			name:      "empty TZID",
@@ -877,12 +964,12 @@ func TestConvertToUTCErr(t *testing.T) {
 				TZID: "Weird",
 				Rules: []tsicsparser.TimezoneRule{
 					// A rule with an unrecognized type — neither Daylight nor Standard.
-					{Type: tsicsparser.RuleType(99), DTStart: time.Now()},
+					{Type: tsicsparser.RuleType(99)},
 				},
 			},
 		},
 		{
-			name:      "invalid BYDAY in RRULE",
+			name:      "invalid BYDAY in daylight RRULE",
 			localTime: time.Date(2025, time.June, 15, 12, 0, 0, 0, time.UTC),
 			tzid:      "US-Eastern",
 			tz: tsicsparser.Timezone{
@@ -899,15 +986,84 @@ func TestConvertToUTCErr(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:      "invalid BYDAY in standard RRULE",
+			localTime: time.Date(2025, time.June, 15, 12, 0, 0, 0, time.UTC),
+			tzid:      "US-Eastern",
+			tz: tsicsparser.Timezone{
+				TZID: "US-Eastern",
+				Rules: []tsicsparser.TimezoneRule{
+					validRules[0],
+					{
+						Type:         tsicsparser.Standard,
+						TZOffsetFrom: -4 * 3600,
+						TZOffsetTo:   -5 * 3600,
+						DTStart:      time.Date(0, time.November, 2, 2, 0, 0, 0, time.UTC),
+						RRule:        &tsicsparser.RRule{Freq: "YEARLY", ByMonth: int(time.November), ByDay: "INVALID"},
+					},
+				},
+			},
+		},
 	}
 	// Loop through the tests and verify that each one returns an error.
 	for _, tt := range tests {
+		// Run this invalid conversion case independently.
 		t.Run(tt.name, func(t *testing.T) {
 			// Attempt to convert the local time to UTC.
 			_, err := tsicsparser.ConvertToUTC(tt.localTime, tt.tzid, tt.tz)
 			// Verify that an error is returned for the invalid input.
 			if err == nil {
+				// Report the invalid timezone that was accepted.
 				t.Error(tserr.NilFailed("convertToUTC"))
+			}
+		})
+	}
+}
+
+// TestParseFractionalTransition checks UTC conversion at both ends of a fractional forward gap.
+func TestParseFractionalTransition(t *testing.T) {
+	// Use a fractional second, which the parser accepts even though RFC 5545 omits that syntax.
+	const calendar = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Example//Calendar//EN\n" +
+		"BEGIN:VTIMEZONE\nTZID:Example\n" +
+		"BEGIN:DAYLIGHT\nDTSTART:20240310T020000.500\nTZOFFSETFROM:-0500\nTZOFFSETTO:-0400\n" +
+		"RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\nEND:DAYLIGHT\n" +
+		"BEGIN:STANDARD\nDTSTART:20241103T020000\nTZOFFSETFROM:-0400\nTZOFFSETTO:-0500\n" +
+		"RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\nEND:STANDARD\nEND:VTIMEZONE\n"
+	// Check that the old offset applies from the gap start up to but not including its end.
+	tests := []struct {
+		name  string    // The local time's relation to the transition.
+		local string    // The event DTSTART in the embedded timezone.
+		want  time.Time // The expected UTC instant.
+	}{
+		{"before gap", "20250309T020000.499", time.Date(2025, time.March, 9, 7, 0, 0, 499_000_000, time.UTC)},
+		{"gap start", "20250309T020000.500", time.Date(2025, time.March, 9, 7, 0, 0, 500_000_000, time.UTC)},
+		{"just inside gap end", "20250309T030000.499", time.Date(2025, time.March, 9, 8, 0, 0, 499_000_000, time.UTC)},
+		{"gap end", "20250309T030000.500", time.Date(2025, time.March, 9, 7, 0, 0, 500_000_000, time.UTC)},
+		{"after gap", "20250309T030000.501", time.Date(2025, time.March, 9, 7, 0, 0, 501_000_000, time.UTC)},
+	}
+	// Exercise the public parser for each local time.
+	for _, tt := range tests {
+		// Run this boundary case independently.
+		t.Run(tt.name, func(t *testing.T) {
+			// Add an event referring to the calendar's embedded timezone.
+			input := calendar + "BEGIN:VEVENT\nUID:fractional\nDTSTAMP:20250101T000000Z\n" +
+				"DTSTART;TZID=Example:" + tt.local + "\nEND:VEVENT\nEND:VCALENDAR\n"
+			// Parse the complete calendar without accessing the host timezone database.
+			cal, err := tsicsparser.Parse(strings.NewReader(input), t.Name())
+			// Stop if parsing failed.
+			if err != nil {
+				// Report the parser error.
+				t.Fatal(tserr.NilExpected(&tserr.NilExpectedArgs{Op: "Parse", Err: err}))
+			}
+			// Require one event before examining its start time.
+			if len(cal.Events) != 1 {
+				// Report the unexpected event count.
+				t.Fatalf("got %d events, want 1", len(cal.Events))
+			}
+			// Check the parsed UTC instant at full precision.
+			if got := cal.Events[0].Start; got != tt.want {
+				// Report the expected and actual UTC instants.
+				t.Errorf("Start for %s = %v, want %v", tt.local, got, tt.want)
 			}
 		})
 	}
