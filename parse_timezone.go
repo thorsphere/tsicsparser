@@ -1,36 +1,37 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tsicsparser
 
-// This file contains functions to parse VTIMEZONE components from ICS files.
+// Import packages for parsing, date handling, and rendering timezones.
 import (
-	"fmt"     // For formatting error messages
-	"strconv" // For converting string representations of numbers to integers
-	"strings" // For string manipulation functions like Split and SplitN
-	"time"    // For working with time and date values
+	"fmt"     // Import fmt to format errors and table cells.
+	"strings" // Import strings to build output and detect UTC suffixes.
+	"time"    // Import time to parse and format dates.
 
-	"github.com/thorsphere/tserr"   // For custom error handling and reporting
-	"github.com/thorsphere/tstable" // For creating and formatting tables for output
+	"github.com/thorsphere/tserr"   // Import tserr to report invalid timezone data.
+	"github.com/thorsphere/tstable" // Import tstable to render timezone tables.
 )
 
-// RuleType distinguishes between standard and daylight saving rules.
+// RuleType identifies whether an observance is standard or daylight time. Its zero value is Standard.
 type RuleType int
 
-// Constants for RuleType
 const (
-	Standard RuleType = iota
-	Daylight
+	Standard RuleType = iota // The STANDARD observance type.
+	Daylight                 // The DAYLIGHT observance type.
 )
 
-// TimezoneRule represents a single timezone transition rule (DAYLIGHT or STANDARD).
+// TimezoneRule represents a single timezone observance (DAYLIGHT or STANDARD).
 type TimezoneRule struct {
-	Type         RuleType  // Type of the rule (Standard or Daylight)
-	DTStart      time.Time // Local time of the first effective date of the rule
-	TZOffsetFrom int       // Offset in seconds BEFORE the rule takes effect
-	TZOffsetTo   int       // Offset in seconds AFTER the rule takes effect
-	TZName       string    // Abbreviation, e.g., "CEST" or "CET"
-	RRule        *RRule    // Optional, missing for fixed transitions (only DTSTART)
+	Type         RuleType  // The observance type.
+	DTStart      time.Time // The local onset from DTSTART, with wall-clock fields stored in time.UTC.
+	TZOffsetFrom int       // The offset in seconds before the transition.
+	TZOffsetTo   int       // The offset in seconds after the transition.
+	TZName       string    // The last display name, or empty if none was supplied.
+	RRule        *RRule    // The recurrence pattern, or nil if not supplied.
 }
 
 // Timezone represents a timezone with its identifier and associated rules.
@@ -45,11 +46,8 @@ type Timezone struct {
 // DTSTART/DTEND parameter to the matching Timezone.
 type Timezones []Timezone
 
-// Lookup returns the Timezone whose TZID matches tzid, or ok=false if
-// no VTIMEZONE in the calendar declares that identifier. Matching is
-// case-sensitive and exact, consistent with RFC 5545 §3.2.20 (TZID is
-// a text parameter; no case-folding is defined by the spec).
-// It returns a tserr.NotFound error if the TZID is not found.
+// Lookup returns the first Timezone whose TZID exactly matches tzid, or a
+// tserr.NotFound error if none matches. Matching is case-sensitive.
 func (tzs Timezones) Lookup(tzid string) (Timezone, error) {
 	// Iterate through the list of Timezones to find a matching TZID.
 	for i := range tzs {
@@ -69,249 +67,325 @@ func (tzs Timezones) String() string {
 	var sb strings.Builder
 	// Iterate through the list of Timezones and append their string representations to the builder.
 	for i := range tzs {
-		// Append the string representation of the current Timezone to the builder.
+		// Append the current timezone; strings.Builder.WriteString always succeeds.
 		sb.WriteString(tzs[i].String())
 	}
 	// Return the concatenated string representation of all Timezones.
 	return sb.String()
 }
 
-// parseTimezone parses a VTIMEZONE component from the scanner, consuming lines
-// until END:VTIMEZONE is reached. It handles both DAYLIGHT and STANDARD
-// sub-components including DTSTART, TZOFFSETFROM, TZOFFSETTO, TZNAME, and RRULE.
+// parseTimezone returns the timezone declared in scanner after BEGIN:VTIMEZONE,
+// or an error if its identifier or observances are missing or invalid.
 func parseTimezone(scanner *ICSScanner) (Timezone, error) {
-	// Initialize a Timezone struct to hold the parsed timezone information.
+	// Collect the timezone identifier and observances in declaration order.
 	var tz Timezone
-	// Initialize a pointer to the current TimezoneRule being parsed (either DAYLIGHT or STANDARD).
-	var currentRule *TimezoneRule
-	// Loop through the lines of the scanner until END:VTIMEZONE is encountered.
+	// Read the component through its closing marker.
 	for scanner.Scan() {
-		// Read the next line from the scanner.
+		// Read the unfolded content line.
 		line := scanner.Text()
-		// Skip empty lines to avoid unnecessary processing.
-		if len(line) == 0 {
+		// Ignore blank lines between properties.
+		if line == "" {
+			// Advance to the next content line.
 			continue
 		}
-		// Split the line into key and value parts using the splitKeyValue function.
+		// Separate the value from the property name and parameters.
 		parts, err := splitKeyValue(line)
-		// If there is an error splitting the line, return an error indicating the issue.
+		// Stop if the content line is malformed.
 		if err != nil {
+			// Preserve the content-line diagnostic.
 			return Timezone{}, err
 		}
-		// Use a switch statement to handle different keys in the VTIMEZONE component.
-		switch parts.Key {
-		// Handle the TZID property, which specifies the timezone identifier.
+		// Recognize properties even when they carry parameters.
+		key, _, err := splitKeyParams(parts.Key)
+		// Stop if the parameters are malformed.
+		if err != nil {
+			// Preserve the parameter diagnostic.
+			return Timezone{}, err
+		}
+		// Dispatch properties and component delimiters at the timezone level.
+		switch key {
 		case "TZID":
-			// Property values are never quoted per RFC 5545 §3.3.11 (text type);
-			// quoting is a parameter-only concept (§3.2). No stripping needed here.
-			tz.TZID = parts.Value
-			// Handle the BEGIN of a timezone rule (DAYLIGHT or STANDARD).
+			// Reject a second identifier rather than replacing the first.
+			if tz.TZID != "" {
+				// Report the duplicate property.
+				return Timezone{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "TZID", Detail: "already set in VTIMEZONE"})
+			}
+			// Decode the TEXT property, not the TZID parameter that references it.
+			tz.TZID = unescapeText(parts.Value)
+			// Do not treat an empty identifier as either a valid ID or an absent property.
+			if tz.TZID == "" {
+				// Report the empty property.
+				return Timezone{}, tserr.Empty("TZID")
+			}
 		case "BEGIN":
-			// If the BEGIN is for a DAYLIGHT or STANDARD rule, initialize a new TimezoneRule.
-			switch parts.Value {
-			// If the BEGIN is for a DAYLIGHT rule,
-			// create a new TimezoneRule with Type set to Daylight.
-			case "DAYLIGHT":
-				currentRule = &TimezoneRule{Type: Daylight}
-			// If the BEGIN is for a STANDARD rule,
-			// create a new TimezoneRule with Type set to Standard.
-			case "STANDARD":
-				currentRule = &TimezoneRule{Type: Standard}
-			// If the BEGIN is for any other value, return an error indicating unexpected BEGIN.
-			default:
-				return Timezone{}, tserr.InvalidFormat(fmt.Sprintf("unexpected BEGIN:%s inside VTIMEZONE", parts.Value))
+			// Reject parameters on the component marker.
+			if parts.Key != key {
+				// Report the invalid opener.
+				return Timezone{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VTIMEZONE", Value: line, Detail: "component marker cannot have parameters"})
 			}
-		// Handle the END of a timezone rule or the entire VTIMEZONE component.
+			// Identify the observance to parse.
+			var ruleType RuleType
+			// Require a supported observance component.
+			switch parts.Value {
+			case "DAYLIGHT":
+				// Select the daylight observance type.
+				ruleType = Daylight
+			case "STANDARD":
+				// Select the standard observance type.
+				ruleType = Standard
+			default:
+				// Report the unsupported component start.
+				return Timezone{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VTIMEZONE", Value: line, Detail: "unexpected component start"})
+			}
+			// Consume and validate the entire observance before appending it.
+			rule, err := parseTimezoneRule(scanner, ruleType)
+			// Do not keep an incomplete or malformed rule.
+			if err != nil {
+				// Propagate the observance diagnostic.
+				return Timezone{}, err
+			}
+			// Retain the validated rule in declaration order.
+			tz.Rules = append(tz.Rules, rule)
 		case "END":
-			// If the END is for a DAYLIGHT or STANDARD rule,
-			// append the current rule to the timezone's rules.
-			switch parts.Value {
-			// If the END is for a DAYLIGHT or STANDARD rule,
-			// append the current rule to the timezone's rules.
-			case "DAYLIGHT":
-				// If the current rule is not nil and is of type Daylight,
-				// append it to the timezone's rules and reset currentRule.
-				if currentRule != nil && currentRule.Type == Daylight {
-					// Append the current rule to the timezone's rules.
-					tz.Rules = append(tz.Rules, *currentRule)
-					// Reset currentRule to nil to indicate that we are no longer processing a rule.
-					currentRule = nil
-				} else {
-					// If the current rule is nil or not of type Daylight, return an error indicating that there is no matching BEGIN:DAYLIGHT.
-					return Timezone{}, tserr.InvalidFormat("END:DAYLIGHT without matching BEGIN:DAYLIGHT")
-				}
-			// If the END is for a STANDARD rule, perform similar checks and actions as for DAYLIGHT.
-			case "STANDARD":
-				// If the current rule is not nil and is of type Standard,
-				// append it to the timezone's rules and reset currentRule.
-				if currentRule != nil && currentRule.Type == Standard {
-					// Append the current rule to the timezone's rules.
-					tz.Rules = append(tz.Rules, *currentRule)
-					// Reset currentRule to nil to indicate that we are no longer processing a rule.
-					currentRule = nil
-				} else {
-					// If the current rule is nil or not of type Standard, return an error indicating that there is no matching BEGIN:STANDARD.
-					return Timezone{}, tserr.InvalidFormat("END:STANDARD without matching BEGIN:STANDARD")
-				}
-			// If the END is for the entire VTIMEZONE component, return the parsed timezone.
-			case "VTIMEZONE":
-				// Return the parsed timezone and a nil error,
-				// indicating successful parsing of the VTIMEZONE component.
-				return tz, nil
-			// If the END is for any other value, return an error indicating unexpected END.
-			default:
-				return Timezone{}, tserr.InvalidFormat(
-					fmt.Sprintf("unexpected END:%s inside VTIMEZONE", parts.Value))
+			// Require the exact closing marker with no parameters.
+			if parts.Key != key || parts.Value != "VTIMEZONE" {
+				// Report the unmatched closing marker.
+				return Timezone{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VTIMEZONE", Value: line, Detail: "expected END:VTIMEZONE"})
 			}
-		// Handle DTSTART for timezone transitions.
-		case "DTSTART":
-			// If the current rule is not nil, parse the DTSTART value and
-			// assign it to the current rule.
-			if currentRule != nil {
-				// Parse the DTSTART value and convert it to time.Time. The isUTC flag is not used
-				// because the DTSTART field is always in local time.
-				t, _, err := parseICSDateTime(parts.Value)
-				// If there is an error parsing the DTSTART value,
-				// return an error indicating the issue.
-				if err != nil {
-					return Timezone{}, err
-				}
-				// Assign the parsed time value to the current rule's DTStart field.
-				currentRule.DTStart = t
-			} else {
-				// If the current rule is nil, return an error indicating that the DTSTART is not associated with any rule.
-				return Timezone{}, tserr.InvalidFormat("DTSTART without a current rule (missing BEGIN:DAYLIGHT or BEGIN:STANDARD)")
+			// Require a TZID and at least one observance, as in RFC 5545 §3.6.5.
+			if tz.TZID == "" {
+				// Report the absent identifier.
+				return Timezone{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VTIMEZONE", Detail: "missing required TZID"})
 			}
-		// Handle TZOFFSETFROM for timezone transitions.
-		case "TZOFFSETFROM":
-			// If the current rule is not nil, parse the TZOFFSETFROM value and
-			// assign it to the current rule.
-			if currentRule != nil {
-				// Parse the TZOFFSETFROM value and convert it to seconds.
-				offset, err := parseOffset(parts.Value)
-				// If there is an error parsing the TZOFFSETFROM value,
-				// return an error indicating the issue.
-				if err != nil {
-					return Timezone{}, err
-				}
-				// Assign the parsed offset value to the current rule's TZOffsetFrom field.
-				currentRule.TZOffsetFrom = offset
-			} else {
-				// If the current rule is nil, return an error indicating that the TZOFFSETFROM is not associated with any rule.
-				return Timezone{}, tserr.InvalidFormat("TZOFFSETFROM without a current rule (missing BEGIN:DAYLIGHT or BEGIN:STANDARD)")
+			// Reject a timezone that cannot supply any offset.
+			if len(tz.Rules) == 0 {
+				// Report the absent observances.
+				return Timezone{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "VTIMEZONE", Value: tz.TZID, Detail: "missing STANDARD or DAYLIGHT observance"})
 			}
-		// Handle TZOFFSETTO for timezone transitions.
-		case "TZOFFSETTO":
-			// If the current rule is not nil, parse the TZOFFSETTO value and
-			// assign it to the current rule.
-			if currentRule != nil {
-				// Parse the TZOFFSETTO value and convert it to seconds.
-				offset, err := parseOffset(parts.Value)
-				// If there is an error parsing the TZOFFSETTO value,
-				// return an error indicating the issue.
-				if err != nil {
-					return Timezone{}, err
-				}
-				// Assign the parsed offset value to the current rule's TZOffsetTo field.
-				currentRule.TZOffsetTo = offset
-			} else {
-				// If the current rule is nil, return an error indicating that the TZOFFSETTO is not associated with any rule.
-				return Timezone{}, tserr.InvalidFormat("TZOFFSETTO without a current rule (missing BEGIN:DAYLIGHT or BEGIN:STANDARD)")
-			}
-		// Handle TZNAME for timezone abbreviations in timezone transitions.
-		case "TZNAME":
-			// If the current rule is not nil, assign the TZNAME value to the current rule.
-			if currentRule != nil {
-				currentRule.TZName = parts.Value
-			} else {
-				// If the current rule is nil, return an error indicating that the TZNAME is not associated with any rule.
-				return Timezone{}, tserr.InvalidFormat("TZNAME without a current rule (missing BEGIN:DAYLIGHT or BEGIN:STANDARD)")
-			}
-		// Handle RRULE for recurrence rules in timezone transitions.
-		case "RRULE":
-			// If the current rule is not nil, parse the RRULE value and assign it to the current rule.
-			if currentRule != nil {
-				// Parse the RRULE value and assign it to the current rule.
-				rrule, err := parseRRule(parts.Value)
-				// If there is an error parsing the RRULE, return an error indicating the issue.
-				if err != nil {
-					return Timezone{}, err
-				}
-				// Assign the parsed RRULE to the current rule's RRule field.
-				currentRule.RRule = rrule
-			} else {
-				// If the current rule is nil, return an error indicating that the RRULE is not associated with any rule.
-				return Timezone{}, tserr.InvalidFormat("RRULE without a current rule (missing BEGIN:DAYLIGHT or BEGIN:STANDARD)")
-			}
+			// Return a complete timezone.
+			return tz, nil
+		case "DTSTART", "TZOFFSETFROM", "TZOFFSETTO", "TZNAME", "RRULE":
+			// Do not accept observance properties at timezone scope.
+			return Timezone{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: key, Value: parts.Value, Detail: "must be inside a STANDARD or DAYLIGHT observance"})
 		}
 	}
-	// Check for any scanning errors that may have occurred during the parsing process.
+	// Prefer a scanner error over a missing closing marker.
 	if err := scanner.Err(); err != nil {
+		// Preserve the underlying scan error.
 		return Timezone{}, err
 	}
-	// END:VTIMEZONE was never encountered.
-	// Return an error indicating that the VTIMEZONE component was not properly closed.
+	// Report a truncated timezone component.
 	return Timezone{}, tserr.NotFound("END:VTIMEZONE")
 }
 
-// parseOffset parses an ICS UTC offset string in ±HHMM format into seconds.
-// Examples: "-0500" → -18000, "+0530" → 19800, "+0000" → 0.
-func parseOffset(s string) (int, error) {
-	// Return an error if the offset string does not have exactly 5 characters (±HHMM).
-	if len(s) != 5 {
-		return 0, tserr.InvalidFormat(fmt.Sprintf("invalid offset length: %s", s))
+// parseTimezoneRule returns the observance declared in scanner after its opening
+// marker, or an error if the marker does not close or a property is invalid.
+func parseTimezoneRule(scanner *ICSScanner, ruleType RuleType) (TimezoneRule, error) {
+	// Record the type and its corresponding component name.
+	rule := TimezoneRule{Type: ruleType}
+	// Use the name to validate and report the closing marker.
+	component := ruleType.String()
+	// Track singleton properties independently of their Go zero values.
+	seen := make(map[string]struct{})
+	// Read through the end of this observance.
+	for scanner.Scan() {
+		// Read the unfolded content line.
+		line := scanner.Text()
+		// Ignore blank lines between properties.
+		if line == "" {
+			// Advance to the next content line.
+			continue
+		}
+		// Separate the value from the property name and parameters.
+		parts, err := splitKeyValue(line)
+		// Stop if the content line is malformed.
+		if err != nil {
+			// Preserve the content-line diagnostic.
+			return TimezoneRule{}, err
+		}
+		// Recognize the property by its base name.
+		key, params, err := splitKeyParams(parts.Key)
+		// Stop if the parameters are malformed.
+		if err != nil {
+			// Preserve the parameter diagnostic.
+			return TimezoneRule{}, err
+		}
+		// Handle delimiters and properties that are not singletons.
+		switch key {
+		case "BEGIN":
+			// An observance cannot contain another component.
+			return TimezoneRule{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: component, Value: line, Detail: "nested component is not permitted"})
+		case "END":
+			// Match the opening component and reject parameters on the marker.
+			if parts.Key != key || parts.Value != component {
+				// Report the mismatched marker and the expected one.
+				return TimezoneRule{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: component, Value: line, Detail: "expected END:" + component})
+			}
+			// Check the required properties in a deterministic order.
+			for _, required := range [...]string{"DTSTART", "TZOFFSETFROM", "TZOFFSETTO"} {
+				// Check presence separately from the parsed values.
+				if _, ok := seen[required]; !ok {
+					// Report the first missing property.
+					return TimezoneRule{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: component, Detail: "missing required " + required})
+				}
+			}
+			// Return a complete observance.
+			return rule, nil
+		case "TZID":
+			// Only the enclosing VTIMEZONE may declare an identifier.
+			return TimezoneRule{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: key, Value: parts.Value, Detail: "must be declared on VTIMEZONE, not inside an observance"})
+		case "TZNAME":
+			// RFC 5545 permits multiple display names; retain the last one.
+			rule.TZName = unescapeText(parts.Value)
+			// Continue without applying the singleton check.
+			continue
+		case "DTSTART", "TZOFFSETFROM", "TZOFFSETTO", "RRULE":
+			// Reject repetitions, including those with different parameters.
+			if _, duplicate := seen[key]; duplicate {
+				// Report the duplicated property.
+				return TimezoneRule{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: key, Detail: "already set in timezone observance"})
+			}
+			// Record the property even when its decoded value is zero.
+			seen[key] = struct{}{}
+		default:
+			// Ignore properties outside the supported subset.
+			continue
+		}
+		// Decode the singleton property using its value type.
+		switch key {
+		case "DTSTART":
+			// Reject non-DATE-TIME value types and references to another timezone.
+			valueType, explicit := params["VALUE"]
+			// Any TZID parameter is invalid on an observance onset.
+			_, hasTZID := params["TZID"]
+			// An observance onset is a local wall time, not an event time.
+			if hasTZID || (explicit && valueType != "DATE-TIME") {
+				// Report the required form.
+				return TimezoneRule{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: key, Value: line, Detail: "expected a local DATE-TIME without TZID"})
+			}
+			// Parse the date and check that it is not UTC.
+			onset, isUTC, err := parseICSDateTime(parts.Value)
+			// Stop if the date-time is malformed.
+			if err != nil {
+				// Include the name of the property being parsed.
+				return TimezoneRule{}, tserr.Op(&tserr.OpArgs{Op: key, Err: err})
+			}
+			// Reject a UTC suffix rather than treating it as wall time.
+			if isUTC {
+				// Report the required local form.
+				return TimezoneRule{}, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: key, Value: parts.Value, Detail: "expected a local DATE-TIME without a Z suffix"})
+			}
+			// Store the local date and time fields.
+			rule.DTStart = onset
+		case "TZOFFSETFROM", "TZOFFSETTO":
+			// Decode the signed offset in seconds.
+			offset, err := parseOffset(parts.Value)
+			// Stop if the offset is invalid.
+			if err != nil {
+				// Include the name of the property being parsed.
+				return TimezoneRule{}, tserr.Op(&tserr.OpArgs{Op: key, Err: err})
+			}
+			// Keep the pre-transition and post-transition offsets separate.
+			if key == "TZOFFSETFROM" {
+				// Store the offset before the transition.
+				rule.TZOffsetFrom = offset
+			} else {
+				// Store the offset after the transition.
+				rule.TZOffsetTo = offset
+			}
+		case "RRULE":
+			// Parse and store the supported recurrence pattern.
+			rule.RRule, err = parseRRule(parts.Value)
+			// Stop if the rule cannot be used for timezone conversion.
+			if err != nil {
+				// Preserve the recurrence diagnostic.
+				return TimezoneRule{}, err
+			}
+		}
 	}
-	// Initialize the sign variable to 1 (positive) by default.
-	sign := 1
-	// Determine the sign of the offset based on the first character of the string.
-	switch s[0] {
-	case '-':
-		sign = -1 // If the first character is '-', set sign to -1 for negative offset.
-	case '+':
-		// If the first character is '+', keep sign as 1 for positive offset.
-	default:
-		// If the first character is neither '-' nor '+', return an error indicating invalid format.
-		return 0, tserr.InvalidFormat(fmt.Sprintf("invalid offset sign: %s", s))
+	// Prefer a scanner error over a missing closing marker.
+	if err := scanner.Err(); err != nil {
+		// Preserve the underlying scan error.
+		return TimezoneRule{}, err
 	}
-	// Parse the hours part of the offset string (characters 1 and 2) and convert it to an integer.
-	hours, err := strconv.Atoi(s[1:3])
-	// If there is an error parsing the hours part, return an error indicating invalid format.
-	if err != nil {
-		return 0, tserr.InvalidFormat(fmt.Sprintf("invalid offset hours: %s", s))
-	}
-	// Parse the minutes part of the offset string (characters 3 and 4) and convert it to an integer.
-	minutes, err := strconv.Atoi(s[3:5])
-	// If there is an error parsing the minutes part, return an error indicating invalid format.
-	if err != nil {
-		return 0, tserr.InvalidFormat(fmt.Sprintf("invalid offset minutes: %s", s))
-	}
-	// Calculate the total offset in seconds by converting hours and minutes to seconds,
-	// applying the sign, and returning the result.
-	return sign * (hours*3600 + minutes*60), nil
+	// Report a truncated observance.
+	return TimezoneRule{}, tserr.NotFound("END:" + component)
 }
 
-// parseICSDateTime parses an ICS datetime string in the form "20070311T020000" or "20070311T020000Z"
-// into a time.Time (interpreted as a local time without timezone info) and
-// a boolean flag indicating if the datetime is already UTC.
+// parseOffset returns the offset in seconds encoded by s in ±HHMM[SS] form,
+// or an error if s is not a valid RFC 5545 UTC-OFFSET.
+func parseOffset(s string) (int, error) {
+	// Require a sign and two or three two-digit fields.
+	if len(s) != 5 && len(s) != 7 {
+		// Report the supported widths.
+		return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "UTC offset", Value: s, Detail: "expected ±HHMM or ±HHMMSS"})
+	}
+	// Check the mandatory sign before decoding the fields.
+	if s[0] != '+' && s[0] != '-' {
+		// Report the missing or invalid sign.
+		return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "UTC offset", Value: s, Detail: "expected '+' or '-' sign"})
+	}
+	// Reject whitespace and signs within the numeric fields.
+	for i := 1; i < len(s); i++ {
+		// Require ASCII decimal digits at every numeric position.
+		if s[i] < '0' || s[i] > '9' {
+			// Report the invalid numeric field.
+			return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "UTC offset", Value: s, Detail: "expected ASCII digits after the sign"})
+		}
+	}
+	// Decode the mandatory hour and minute fields.
+	hours := int(s[1]-'0')*10 + int(s[2]-'0')
+	// Decode minutes separately so out-of-range fields cannot normalize.
+	minutes := int(s[3]-'0')*10 + int(s[4]-'0')
+	// Default to whole minutes when the seconds field is absent.
+	seconds := 0
+	// Read the optional seconds field if present.
+	if len(s) == 7 {
+		// Decode both digits of the field.
+		seconds = int(s[5]-'0')*10 + int(s[6]-'0')
+	}
+	// Apply the field limits, including the offset-specific ban on second 60.
+	if hours > 23 || minutes > 59 || seconds > 59 {
+		// Reject overflowing fields rather than treating them as a different offset.
+		return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "UTC offset", Value: s, Detail: "hours must be 00–23 and minutes and seconds must be 00–59"})
+	}
+	// Combine the validated fields before applying the sign.
+	offset := hours*3600 + minutes*60 + seconds
+	// Check the negative form separately because negative zero is forbidden.
+	if s[0] == '-' {
+		// Reject negative zero in either supported width.
+		if offset == 0 {
+			// Report the invalid representation of zero.
+			return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "UTC offset", Value: s, Detail: "negative zero is not permitted"})
+		}
+		// Return the negative offset in seconds.
+		return -offset, nil
+	}
+	// Return the nonnegative offset in seconds.
+	return offset, nil
+}
+
+// parseICSDateTime returns the date and time fields in s, whether s has a UTC
+// suffix, and an error if s is invalid. It uses time.UTC to store the fields
+// even when they represent local wall time rather than a UTC instant.
 func parseICSDateTime(s string) (time.Time, bool, error) {
-	// Initialize a layout string to hold the datetime layout
-	var layout string
-	// Check if the datetime is already UTC by checking if it ends with "Z"
+	// Use the local date-time layout unless the value has an explicit UTC suffix.
+	layout := "20060102T150405"
+	// Record whether the input specifies UTC.
 	isUTC := strings.HasSuffix(s, "Z")
-	// If the datetime is already UTC, use a different layout
+	// Match the literal suffix for a UTC date-time.
 	if isUTC {
-		layout = "20060102T150405Z"
-	} else { // Otherwise, use the default layout
-		layout = "20060102T150405"
+		// Extend the layout without selecting a host timezone.
+		layout += "Z"
 	}
-	// Use the time.Parse function to parse the ICS datetime string using the specified layout.
+	// Parse the fields without consulting the host timezone database.
 	t, err := time.Parse(layout, s)
-	// If there is an error during parsing, return a zero time.Time value, the isUTC flag, and
-	// an error indicating invalid format.
+	// Reject a malformed date-time.
 	if err != nil {
-		return time.Time{}, false, tserr.InvalidFormat(fmt.Sprintf("invalid datetime format: %s", s))
+		// Return no parsed value or suffix flag on error.
+		return time.Time{}, false, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "DATE-TIME", Value: s, Detail: err.Error()})
 	}
-	// Return the parsed time.Time value, the isUTC flag, and a nil error, indicating successful parsing.
+	// Return the fields and their UTC interpretation flag separately.
 	return t, isUTC, nil
 }
 
@@ -331,39 +405,62 @@ func (rt RuleType) String() string {
 	}
 }
 
-// String returns a formatted string representation of the Timezone struct,
-// including its TZID and associated rules. It uses the tstable package to create a table-like output.
+// String returns a table with the timezone identifier and its observances, or a
+// diagnostic if a cell cannot be rendered.
 func (tz Timezone) String() string {
-	// Create a new table
+	// Create the table with the timezone identifier in its header.
 	tbl, err := tstable.New([]string{"Timezone ID", tz.TZID})
-	// If there is an error, return an empty string
+	// Do not attempt to add rows if the table could not be created.
 	if err != nil {
+		// Report the header error without changing the String signature.
 		return fmt.Sprintf("<error creating table: %v>", err)
 	}
-	// If there are no rules, indicate that in the table and return the string representation.
+	// Render manually constructed timezones with no rules explicitly.
 	if len(tz.Rules) == 0 {
-		tbl.AddRow([]string{"Rules", "<none>"})
+		// Add the empty state as a single row.
+		if err := tbl.AddRow([]string{"Rules", "<none>"}); err != nil {
+			// Report the row error rather than returning a partial table.
+			return fmt.Sprintf("<error rendering timezone: %v>", err)
+		}
+		// Return the table containing the empty state.
 		return tbl.String()
 	}
-	// Add rows for each rule in the timezone
+	// Render rules in declaration order.
 	for i, rule := range tz.Rules {
-		// Add a separator between rules for better readability
+		// Separate adjacent rules, but leave the first rule at the top.
 		if i > 0 {
-			tbl.AddSeparator()
+			// Mark the end of the previous rule.
+			if err := tbl.AddSeparator(); err != nil {
+				// Report the separator error rather than returning a partial table.
+				return fmt.Sprintf("<error rendering timezone: %v>", err)
+			}
 		}
-		// Add rows for the rule's details
-		tbl.AddRow([]string{"Rule Type", rule.Type.String()})
-		tbl.AddRow([]string{"DTStart", rule.DTStart.Format(time.RFC3339)})
-		tbl.AddRow([]string{"TZOffsetFrom", fmt.Sprintf("%+d", rule.TZOffsetFrom)})
-		tbl.AddRow([]string{"TZOffsetTo", fmt.Sprintf("%+d", rule.TZOffsetTo)})
-		tbl.AddRow([]string{"TZName", rule.TZName})
-		// If the rule has an RRule, add its details to the table
+		// Assemble rows common to every observance.
+		rows := [][]string{
+			{"Rule Type", rule.Type.String()},
+			{"DTStart", rule.DTStart.Format(time.RFC3339)},
+			{"TZOffsetFrom", fmt.Sprintf("%+d", rule.TZOffsetFrom)},
+			{"TZOffsetTo", fmt.Sprintf("%+d", rule.TZOffsetTo)},
+			{"TZName", rule.TZName},
+		}
+		// Add recurrence details only when a rule was supplied.
 		if rule.RRule != nil {
-			tbl.AddRow([]string{"RRule Freq", rule.RRule.Freq})
-			tbl.AddRow([]string{"RRule ByMonth", fmt.Sprintf("%d", rule.RRule.ByMonth)})
-			tbl.AddRow([]string{"RRule ByDay", rule.RRule.ByDay})
+			// Preserve the frequency, month, and weekday display order.
+			rows = append(rows,
+				[]string{"RRule Freq", rule.RRule.Freq},
+				[]string{"RRule ByMonth", fmt.Sprintf("%d", rule.RRule.ByMonth)},
+				[]string{"RRule ByDay", rule.RRule.ByDay},
+			)
+		}
+		// Add the rows in display order.
+		for _, row := range rows {
+			// Detect cells rejected by the table library.
+			if err := tbl.AddRow(row); err != nil {
+				// Identify the row instead of silently omitting it.
+				return fmt.Sprintf("<error rendering timezone %s: %v>", row[0], err)
+			}
 		}
 	}
-	// Return the formatted table as a string
+	// Return the completed table.
 	return tbl.String()
 }
