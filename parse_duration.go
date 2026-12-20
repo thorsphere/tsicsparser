@@ -1,122 +1,135 @@
-// Copyright (c) 2026 thorsphere.
-// All Rights Reserved. Use is governed by the Functional Source License v1.1
-// (FSL-1.1-ALv2) that can be found in the LICENSE file.
+// Required Notice: Copyright (c) 2026 thorsphere (https://thorsphere.com)
+//
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Use is governed by the PolyForm Noncommercial License 1.0.0 that can be
+// found in the LICENSE.md file. Any use not permitted by the license requires a separate license.
+
 package tsicsparser
 
 // Import the necessary packages for formatting, mathematical operations, string conversion,
 // time handling, and custom error handling.
 import (
 	"fmt"     // For formatting error messages
-	"math"    // For mathematical operations, specifically to get the maximum int64 value
-	"strconv" // For converting strings to integers
-	"time"    // For handling time durations
+	"math"    // For the maximum int64 value.
+	"strconv" // For parsing decimal component values.
+	"time"    // For handling time durations.
 
 	"github.com/thorsphere/tserr" // Custom error handling package for the project
 )
 
-// parseDuration parses an ICS duration string (ISO 8601) and returns a time.Duration.
-// Examples: "PT0M", "PT1H30M", "P1DT2H", "P7W", "-PT1H", "+PT15M"
-//
-// Per RFC 5545 §3.3.6, the grammar is:
-//
-//	dur-value = (["+"] / "-") "P" (dur-date / dur-time | dur-week | dur-day)
-//	dur-date  = dur-day [dur-time]
-//	dur-time  = "T" (dur-hour / dur-minute / dur-second)
-//
-// At least one duration component is required; "P" and "PT" alone are invalid.
-// Values that would overflow time.Duration (an int64 of nanoseconds) are rejected
-// rather than silently wrapping around.
+// parseDuration returns the fixed-length time.Duration represented by s under
+// RFC 5545 §3.3.6, with days and weeks counted as 24 hours and seven days.
+// It returns an error for invalid syntax or a value outside the time.Duration range.
 func parseDuration(s string) (time.Duration, error) {
-	// If the string is empty or does not start with 'P', return an error.
+	// Require input before examining the optional sign.
 	if len(s) == 0 {
-		return 0, tserr.InvalidFormat(fmt.Sprintf("invalid duration: %s", s))
+		// Report the missing duration.
+		return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "duration", Value: s, Detail: "empty duration"})
 	}
-	// Handle an optional leading sign (RFC 5545 allows '+' or '-').
-	// A leading '-' negates the resulting duration.
+	// Default to a positive duration.
 	sign := time.Duration(1)
+	// Preserve the source text for errors that describe the entire duration.
+	original := s
+	// Handle the optional sign before checking for the prefix.
 	switch s[0] {
-	case '+': // Leading '+' is optional and can be ignored.
-		s = s[1:] // Strip the '+' prefix
-	case '-': // Leading '-' indicates a negative duration.
-		sign = -1 // Negate the resulting duration
-		s = s[1:] // Strip the '-' prefix
+	case '+':
+		// Consume the explicit positive sign.
+		s = s[1:]
+	case '-':
+		// Apply the negative sign after accumulating the magnitude.
+		sign = -1
+		// Consume the explicit negative sign.
+		s = s[1:]
 	}
-	// After stripping the sign, the next character must be 'P'.
+	// Require the duration prefix immediately after the optional sign.
 	if len(s) == 0 || s[0] != 'P' {
-		return 0, tserr.InvalidFormat(fmt.Sprintf("invalid duration: %s", s))
+		// Report the invalid prefix with the complete input.
+		return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "duration", Value: original, Detail: "expected 'P' prefix"})
 	}
-	// Strip the 'P' prefix
+	// Consume the duration prefix.
 	s = s[1:]
-	// maxDuration is the largest value representable by time.Duration
-	// (an int64 count of nanoseconds). We accumulate the magnitude into dur
-	// (always non-negative) and apply the sign at the end, so all overflow
-	// checks below are against this upper bound.
+	// Reject a prefix with no components.
+	if len(s) == 0 {
+		// Report the missing component.
+		return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "duration", Value: original, Detail: "no components after 'P'"})
+	}
+	// maxDuration is the largest nonnegative magnitude; whole seconds cannot
+	// represent the one extra nanosecond available on the negative side.
 	const maxDuration = time.Duration(math.MaxInt64)
+	// Track the unsigned total and the last accepted grammar symbol.
 	var (
-		// Initialize variables to hold the total duration and a flag indicating if we are in the time part.
-		dur    time.Duration
-		inTime bool
-		// Track whether at least one duration component was parsed, so that
-		// bare "P" or "PT" (which produce no components) are rejected.
-		components int
+		dur      time.Duration // The total magnitude accumulated so far.
+		previous byte          // The last unit or 'T'; zero means neither has been seen.
 	)
-	// Loop through the string until all characters are processed.
+	// Consume each component, including the time separator if present.
 	for len(s) > 0 {
-		// If the next character is 'T', we are entering the time part of the duration.
+		// A time section may appear on its own or after a day component.
 		if s[0] == 'T' {
-			// Set the inTime flag to true for the next iteration.
-			inTime = true
-			// Strip the 'T' prefix from the string for the next iteration.
+			// Reject repeated or misplaced separators and empty time sections.
+			if (previous != 0 && previous != 'D') || len(s) == 1 {
+				// Report the invalid time section with the complete input.
+				return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "duration", Value: original, Detail: "unexpected 'T' or missing time component after 'T'"})
+			}
+			// Expect a time component next.
+			previous = 'T'
+			// Consume the time separator.
 			s = s[1:]
-			// Continue to the next iteration to process the time part.
+			// Start the next iteration at the first time component.
 			continue
 		}
 		// Find the run of digits forming the next number.
 		i := 0
 		// Loop through the string to find the end of the number substring.
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			// Include the next digit.
 			i++
 		}
 		// If no digits were found, return an error indicating an invalid duration format.
 		if i == 0 {
-			return 0, tserr.InvalidFormat(fmt.Sprintf("invalid duration: expected number at %s", s))
+			// Report the missing component number.
+			return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "duration component", Value: s, Detail: "expected number"})
 		}
-		// Parse the number. The digit scan guarantees only digits, but we
-		// assert the error explicitly so a future refactor cannot silently
-		// produce a zero value. Note: strconv.Atoi also rejects numbers that
-		// do not fit in platform `int`, which on 64-bit caps n at MaxInt64.
-		n, err := strconv.Atoi(s[:i])
-		// If there is an error parsing the number, return an error indicating an invalid duration format.
+		// Parse with a fixed width so the supported range is independent of int size.
+		n, err := strconv.ParseInt(s[:i], 10, 64)
+		// Reject numbers outside the component integer range.
 		if err != nil {
-			return 0, tserr.InvalidFormat(fmt.Sprintf("invalid duration: bad number %q: %v", s[:i], err))
+			// Report the component whose number could not be represented.
+			return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "duration number", Value: s[:i], Detail: err.Error()})
 		}
 		// Strip the number from the string for the next iteration.
 		s = s[i:]
 		// If the string is empty after the number, return an error indicating a missing unit.
 		if len(s) == 0 {
-			return 0, tserr.InvalidFormat("invalid duration: missing unit")
+			// Report the missing unit after the number.
+			return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "duration", Detail: "missing unit"})
 		}
 		// The next character is the unit (W, D, H, M, S).
 		unit := s[0]
 		// Strip the unit character from the string for the next iteration.
 		s = s[1:]
-		// Resolve the per-unit magnitude once, validating the unit in the same
-		// switch. Keeping the unit→duration mapping in one place makes the
-		// overflow check below uniform across all units.
+		// Determine the magnitude of an accepted unit for the overflow checks.
 		var unitDur time.Duration
+		// Match only RFC 5545 transitions: a week stands alone, and seconds
+		// following hours require an explicit minute component.
 		switch {
-		case !inTime && unit == 'W': // Weeks
+		case unit == 'W' && previous == 0 && len(s) == 0:
+			// Convert a standalone week to a fixed length.
 			unitDur = 7 * 24 * time.Hour
-		case !inTime && unit == 'D': // Days
+		case unit == 'D' && previous == 0:
+			// Convert a day to a fixed length.
 			unitDur = 24 * time.Hour
-		case inTime && unit == 'H': // Hours
+		case unit == 'H' && previous == 'T':
+			// Allow hours only at the beginning of the time section.
 			unitDur = time.Hour
-		case inTime && unit == 'M': // Minutes
+		case unit == 'M' && (previous == 'T' || previous == 'H'):
+			// Allow minutes first or after hours.
 			unitDur = time.Minute
-		case inTime && unit == 'S': // Seconds
+		case unit == 'S' && (previous == 'T' || previous == 'M'):
+			// Allow seconds first or after minutes.
 			unitDur = time.Second
-		default: // Invalid unit, or unit in the wrong section (e.g. 'H' before 'T').
-			return 0, tserr.InvalidFormat(fmt.Sprintf("invalid duration unit: %c", unit))
+		default:
+			// Report an unknown unit or one that is invalid at this position.
+			return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "duration unit", Value: string(unit), Detail: "unrecognized unit or invalid component order"})
 		}
 		// --- Overflow guards ---
 		// time.Duration is an int64 of nanoseconds, so very large component
@@ -127,7 +140,8 @@ func parseDuration(s string) (time.Duration, error) {
 		//    stays in range. Comparing in time.Duration space avoids any
 		//    dependence on the platform width of `int`.
 		if time.Duration(n) > maxDuration/unitDur {
-			return 0, tserr.InvalidFormat(fmt.Sprintf("duration overflow: %d%c exceeds maximum representable time.Duration", n, unit))
+			// Report overflow before multiplying the component.
+			return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "duration component", Value: fmt.Sprintf("%d%c", n, unit), Detail: "duration overflow: exceeds maximum representable time.Duration"})
 		}
 		// Compute the contribution of this component to the total duration.
 		contribution := time.Duration(n) * unitDur
@@ -135,16 +149,13 @@ func parseDuration(s string) (time.Duration, error) {
 		//    is the remaining headroom (both dur and contribution are
 		//    non-negative at this point).
 		if contribution > maxDuration-dur {
-			return 0, tserr.InvalidFormat("duration overflow: cumulative duration exceeds maximum representable time.Duration")
+			// Report overflow before adding the component to the total.
+			return 0, tserr.InvalidFormat(&tserr.InvalidFormatArgs{F: "duration", Detail: "duration overflow: cumulative duration exceeds maximum representable time.Duration"})
 		}
+		// Accumulate the validated component.
 		dur += contribution
-		// Increment the components counter to indicate that at least one duration component was parsed.
-		components++
-	}
-	// RFC 5545 requires at least one duration component. Reject bare "P",
-	// "PT", "-P", "+PT", etc., which would otherwise parse as zero.
-	if components == 0 {
-		return 0, tserr.InvalidFormat("invalid duration: no components after 'P'")
+		// Record which unit may precede the next component.
+		previous = unit
 	}
 	// Return the parsed duration.
 	return sign * dur, nil
